@@ -63,6 +63,11 @@ export async function ensureLeadSchema() {
     bytes bytea NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
   )`;
+  // lead.primehub.dev/realestate books a call slot. Stored as an absolute
+  // instant; one booking per slot (the unique index is what stops two agents
+  // landing on the same time when they submit at once).
+  await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS appointment_at timestamptz`;
+  await sql()`CREATE UNIQUE INDEX IF NOT EXISTS website_design_leads_appt_uq ON website_design_leads (appointment_at) WHERE appointment_at IS NOT NULL`;
   await sql()`CREATE INDEX IF NOT EXISTS website_design_leads_phone_idx ON website_design_leads (phone, created_at)`;
   ready = true;
 }
@@ -194,6 +199,59 @@ export const ownerNewLeadSms = (
   return fitSms((b) => `Website lead (${src}): ${b} | ${who} | ${phone} | hosting ${canPay ? "yes" : "no"} | GBP none`, business);
 };
 
+// ── lead.primehub.dev/realestate (call bookings) ────────────────────────────
+// The owner reads times in Eastern; the agent gets their own time zone (the
+// page sends it), with the zone named so nobody guesses.
+export const OWNER_TZ = "America/New_York";
+export const okTimeZone = (tz: unknown): string => {
+  if (typeof tz !== "string" || !tz || tz.length > 64) return OWNER_TZ;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return tz;
+  } catch {
+    return OWNER_TZ;
+  }
+};
+export const fmtSlot = (iso: string, tz: string) => {
+  const d = new Date(iso);
+  const day = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric" }).format(d).replace(",", "");
+  const time = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "2-digit", timeZoneName: "short" })
+    .format(d)
+    .replace(" AM", "am")
+    .replace(" PM", "pm");
+  return `${day} at ${time}`;
+};
+export const ownerBookingLeadSms = (name: string, business: string, phone: string, appointmentIso: string) =>
+  fitSms((b) => `RE website call: ${fmtSlot(appointmentIso, OWNER_TZ)} | ${asciiSms(name) || "no name"} | ${b} | ${phone}`, business);
+export const bookingOpenerSms = (name: string, appointmentIso: string, tz: string) => {
+  const first = asciiSms(firstName(name)).slice(0, 14);
+  const build = (who: string) =>
+    asciiSms(
+      `Hey${who ? ` ${who}` : ""}, you're booked for a call about your real estate website on ${fmtSlot(appointmentIso, tz)}. ` +
+        `I'll call this number then. Text here to move it.`,
+    );
+  // One segment always: a long first name is the thing that goes.
+  const out = build(first);
+  return out.length <= SMS_MAX ? out : build("");
+};
+export const LEAD_BOOKING_OPENER_DELAY_MS = 8_000;
+
+export class SlotTakenError extends Error {
+  constructor() {
+    super("Slot taken");
+  }
+}
+
+/** Future booked slots, times only (the public page reads this through PrimeHub). */
+export async function bookedSlots(): Promise<string[]> {
+  await ensureLeadSchema();
+  const rows = (await sql()`
+    SELECT appointment_at FROM website_design_leads
+    WHERE appointment_at IS NOT NULL AND appointment_at > now()
+    ORDER BY appointment_at LIMIT 500`) as any[];
+  return rows.map((r) => new Date(r.appointment_at).toISOString());
+}
+
 export interface LeadGbp {
   name?: string;
   address?: string;
@@ -214,6 +272,8 @@ export interface CreateLeadInput {
   gbp?: LeadGbp | null;
   // /barber-design-lead only: the raw booking URL the barber pasted.
   bookingLink?: string;
+  // lead.primehub.dev/realestate only: the booked call slot (ISO instant).
+  appointment?: string | null;
 }
 
 export interface CreateLeadResult {
@@ -233,18 +293,29 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const name = (input.name || "").trim().slice(0, 80);
   const page = (input.page || "").slice(0, 200);
   const bookingLink = (input.bookingLink || "").trim().slice(0, 500);
+  const apptMs = input.appointment ? Date.parse(input.appointment) : NaN;
+  const appointment = Number.isFinite(apptMs) ? new Date(apptMs).toISOString() : null;
   const q = sql();
 
   // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
+  // A booking only counts as a repeat of the SAME slot: an agent who books,
+  // then rebooks another time a minute later, must not be told "booked" while
+  // nothing is saved.
   const recent = (await q`
     SELECT id FROM website_design_leads
     WHERE phone = ${phone} AND created_at > now() - interval '10 minutes'
+      AND appointment_at IS NOT DISTINCT FROM ${appointment}::timestamptz
     LIMIT 1`) as any[];
   if (recent.length) return { ok: true, phone, duplicate: true, leadSms: null, ownerSms: null };
 
-  await q`
-    INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant)
-    VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb)`;
+  try {
+    await q`
+      INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at)
+      VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz)`;
+  } catch (err: any) {
+    if (appointment && (err?.code === "23505" || /website_design_leads_appt_uq/.test(String(err?.message)))) throw new SlotTakenError();
+    throw err;
+  }
   // Surface the lead in the dialer (Texts tab shows the business name).
   await q`
     INSERT INTO dialer_leads (phone, name, business, status, notes)
@@ -273,7 +344,9 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
     const owner = await twilio("/Messages.json", {
       To: OWNER_ALERT_NUMBER,
       From: from,
-      Body: input.applicant
+      Body: appointment
+        ? ownerBookingLeadSms(name, business, phone, appointment)
+        : input.applicant
         ? ownerUgcLeadSms(name || business, phone, input.applicant.social || "", input.canPay)
         : bookingLink
         ? ownerBarberLeadSms(phone, bookingLink)
