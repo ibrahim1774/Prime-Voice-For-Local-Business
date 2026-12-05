@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, after } from "next/server";
-import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError } from "@/lib/websiteDesignLeads";
+import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError } from "@/lib/websiteDesignLeads";
 import { sql, twilio, twilioEnv } from "@/lib/dialer/core";
 
 export const maxDuration = 60;
@@ -33,7 +33,10 @@ export async function POST(request: NextRequest) {
     const bookingLink = String(body?.bookingLink ?? "");
     // "realestate" = lead.primehub.dev/realestate: a booked call slot plus the
     // agent's own time zone for their confirmation text.
-    const appointment = variant === "realestate" && body?.appointment ? String(body.appointment) : null;
+    // "booking" = lead.primehub.dev/<niche>: the same call booking for other
+    // trades, with a short niche label ("cookie shop") for both texts.
+    const niche = variant === "booking" ? cleanNiche(body?.niche) : "";
+    const appointment = (variant === "realestate" || niche) && body?.appointment ? String(body.appointment) : null;
     const tz = okTimeZone(body?.tz);
     const result = await createWebsiteDesignLead({
       business,
@@ -45,13 +48,17 @@ export async function POST(request: NextRequest) {
       bookingLink,
       applicant: body?.applicant && typeof body.applicant === "object" ? body.applicant : null,
       appointment,
+      niche,
     });
     if (!result.duplicate && canPay) {
       // Respond now; the lead's opener text goes out ~7s later (10s for /lead).
       after(async () => {
         try {
           const sid = appointment
-            ? await sendLeadOpener(result.phone, name, business, LEAD_BOOKING_OPENER_DELAY_MS, bookingOpenerSms(name, appointment, tz))
+            ? await sendLeadOpener(
+                result.phone, name, business, LEAD_BOOKING_OPENER_DELAY_MS,
+                niche ? nicheBookingOpenerSms(niche, name, appointment, tz) : bookingOpenerSms(name, appointment, tz),
+              )
             : variant === "ugc"
             ? await sendLeadOpener(result.phone, name, business, LEAD_UGC_OPENER_DELAY_MS, ugcOpenerSms(name || business))
             : variant === "barber"

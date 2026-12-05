@@ -236,6 +236,28 @@ export const bookingOpenerSms = (name: string, appointmentIso: string, tz: strin
 };
 export const LEAD_BOOKING_OPENER_DELAY_MS = 8_000;
 
+// ── lead.primehub.dev/<niche> (same call booking, other trades) ─────────────
+// The page sends a short label like "cookie shop". Letters and spaces only, so
+// nothing odd lands in a text.
+export const cleanNiche = (v: unknown): string =>
+  typeof v === "string" ? v.toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 24) : "";
+const capFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const ownerNicheBookingSms = (niche: string, name: string, business: string, phone: string, appointmentIso: string) =>
+  fitSms((b) => `${capFirst(niche)} site call: ${fmtSlot(appointmentIso, OWNER_TZ)} | ${asciiSms(name) || "no name"} | ${b} | ${phone}`, business);
+// Confirms the time and asks for something to build the site from, in one
+// segment. Drops pieces in order until it fits: the niche words, then the name.
+export const nicheBookingOpenerSms = (niche: string, name: string, appointmentIso: string, tz: string) => {
+  const first = asciiSms(firstName(name)).slice(0, 14);
+  const when = fmtSlot(appointmentIso, tz);
+  const ask = "Can you send your Google Business Profile before then?";
+  const build = (who: string, about: boolean) =>
+    asciiSms(`Hey${who ? ` ${who}` : ""}, you're booked for a call${about ? ` about your ${niche} website` : ""} on ${when}. ${ask}`);
+  for (const out of [build(first, true), build("", true), build(first, false), build("", false)]) {
+    if (out.length <= SMS_MAX) return out;
+  }
+  return build("", false).slice(0, SMS_MAX);
+};
+
 export class SlotTakenError extends Error {
   constructor() {
     super("Slot taken");
@@ -274,6 +296,8 @@ export interface CreateLeadInput {
   bookingLink?: string;
   // lead.primehub.dev/realestate only: the booked call slot (ISO instant).
   appointment?: string | null;
+  // lead.primehub.dev/<niche>: short label for the owner alert, e.g. "cookie shop".
+  niche?: string;
 }
 
 export interface CreateLeadResult {
@@ -345,7 +369,9 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
       To: OWNER_ALERT_NUMBER,
       From: from,
       Body: appointment
-        ? ownerBookingLeadSms(name, business, phone, appointment)
+        ? input.niche
+          ? ownerNicheBookingSms(input.niche, name, business, phone, appointment)
+          : ownerBookingLeadSms(name, business, phone, appointment)
         : input.applicant
         ? ownerUgcLeadSms(name || business, phone, input.applicant.social || "", input.canPay)
         : bookingLink
