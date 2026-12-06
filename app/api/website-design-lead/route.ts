@@ -50,7 +50,11 @@ export async function POST(request: NextRequest) {
       appointment,
       niche,
     });
-    if (!result.duplicate && canPay) {
+    // Booked calls (lead.primehub.dev): no automated text to the customer for
+    // now (owner, 2026-12-06). The owner alert still goes out from
+    // createWebsiteDesignLead. Flip this to bring the confirmation text back.
+    const SEND_BOOKING_CUSTOMER_TEXT = false;
+    if (!result.duplicate && canPay && (!appointment || SEND_BOOKING_CUSTOMER_TEXT)) {
       // Respond now; the lead's opener text goes out ~7s later (10s for /lead).
       after(async () => {
         try {
