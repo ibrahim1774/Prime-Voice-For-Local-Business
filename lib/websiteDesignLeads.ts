@@ -258,6 +258,56 @@ export const nicheBookingOpenerSms = (niche: string, name: string, appointmentIs
   return build("", false).slice(0, SMS_MAX);
 };
 
+// The Instagram, Facebook or Google Business Profile link a booking page
+// asks for (lead.primehub.dev/cookie). PrimeHub already normalises it; this
+// only re-checks: http(s), printable ASCII, no spaces, 300 chars max, else "".
+export const cleanProfileLink = (v: unknown): string => {
+  if (typeof v !== "string") return "";
+  const s = v.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!s || s.length > 300 || !/^https?:\/\/[^\s]+$/i.test(s) || /[^\x21-\x7E]/.test(s)) return "";
+  try {
+    const u = new URL(s);
+    return /^https?:$/.test(u.protocol) && u.hostname.includes(".") ? s : "";
+  } catch {
+    return "";
+  }
+};
+// Like fitSms, but gives up (null) instead of cutting the tail, so a link at
+// the end is never sent half there.
+const fitSmsWhole = (build: (business: string) => string, business: string): string | null => {
+  let biz = asciiSms(business);
+  let out = asciiSms(build(biz));
+  while (out.length > SMS_MAX && biz.length > 6) {
+    biz = biz.slice(0, Math.max(6, biz.length - 4)).trim();
+    out = asciiSms(build(biz));
+  }
+  return out.length <= SMS_MAX ? out : null;
+};
+// Owner alert(s) for a booked call. With no profile link this is exactly the
+// one text it always was. With one, the link rides on a second line when the
+// whole thing still fits one segment; otherwise the alert goes as before and
+// the full link follows in its own text, never cut.
+export const ownerBookingAlertTexts = (opts: {
+  niche?: string;
+  name: string;
+  business: string;
+  phone: string;
+  appointmentIso: string;
+  profile?: string;
+}): string[] => {
+  const { niche, name, business, phone, appointmentIso } = opts;
+  const base = niche
+    ? ownerNicheBookingSms(niche, name, business, phone, appointmentIso)
+    : ownerBookingLeadSms(name, business, phone, appointmentIso);
+  const profile = cleanProfileLink(opts.profile);
+  if (!profile) return [base];
+  const who = asciiSms(name) || "no name";
+  const when = fmtSlot(appointmentIso, OWNER_TZ);
+  const head = (b: string) => (niche ? `${capFirst(niche)} site call: ${when} | ${who} | ${b} | ${phone}` : `RE website call: ${when} | ${who} | ${b} | ${phone}`);
+  const one = fitSmsWhole((b) => `${head(b)}\nProfile: ${profile}`, business);
+  return one ? [one] : [base, asciiSms(`Profile for ${phone}: ${profile}`)];
+};
+
 export class SlotTakenError extends Error {
   constructor() {
     super("Slot taken");
@@ -298,6 +348,9 @@ export interface CreateLeadInput {
   appointment?: string | null;
   // lead.primehub.dev/<niche>: short label for the owner alert, e.g. "cookie shop".
   niche?: string;
+  // lead.primehub.dev/cookie: Instagram, Facebook or Google Business Profile
+  // link. Goes in the owner alert and on the dialer lead's notes.
+  profile?: string;
 }
 
 export interface CreateLeadResult {
@@ -319,6 +372,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const bookingLink = (input.bookingLink || "").trim().slice(0, 500);
   const apptMs = input.appointment ? Date.parse(input.appointment) : NaN;
   const appointment = Number.isFinite(apptMs) ? new Date(apptMs).toISOString() : null;
+  const profile = cleanProfileLink(input.profile);
   const q = sql();
 
   // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
@@ -340,11 +394,21 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
     if (appointment && (err?.code === "23505" || /website_design_leads_appt_uq/.test(String(err?.message)))) throw new SlotTakenError();
     throw err;
   }
-  // Surface the lead in the dialer (Texts tab shows the business name).
+  // Surface the lead in the dialer (Texts tab shows the business name). The
+  // profile link, when there is one, goes on the lead's notes: added on top
+  // of whatever is there (newest first, like call notes), never replacing the
+  // owner's own notes, and not added twice.
+  const profileNote = profile ? `Profile: ${profile}` : "";
   await q`
     INSERT INTO dialer_leads (phone, name, business, status, notes)
-    VALUES (${phone}, ${name}, ${business}, 'new', ${"Website design lead (primehub.dev)"})
-    ON CONFLICT (phone) DO UPDATE SET name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE dialer_leads.name END, business = EXCLUDED.business, updated_at = now()`;
+    VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\nWebsite design lead (primehub.dev)` : "Website design lead (primehub.dev)"})
+    ON CONFLICT (phone) DO UPDATE SET name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE dialer_leads.name END, business = EXCLUDED.business,
+      notes = CASE
+        WHEN ${profileNote}::text = '' OR position(${profileNote}::text in dialer_leads.notes) > 0 THEN dialer_leads.notes
+        WHEN dialer_leads.notes = '' THEN ${profileNote}::text
+        ELSE ${profileNote}::text || E'\n' || dialer_leads.notes
+      END,
+      updated_at = now()`;
 
   const { from } = twilioEnv();
 
@@ -365,13 +429,14 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // lock screen without any new wording.
   let ownerSid: string | null = null;
   try {
+    const [first, ...more] = appointment
+      ? ownerBookingAlertTexts({ niche: input.niche, name, business, phone, appointmentIso: appointment, profile })
+      : [];
     const owner = await twilio("/Messages.json", {
       To: OWNER_ALERT_NUMBER,
       From: from,
-      Body: appointment
-        ? input.niche
-          ? ownerNicheBookingSms(input.niche, name, business, phone, appointment)
-          : ownerBookingLeadSms(name, business, phone, appointment)
+      Body: first
+        ? first
         : input.applicant
         ? ownerUgcLeadSms(name || business, phone, input.applicant.social || "", input.canPay)
         : bookingLink
@@ -379,6 +444,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
         : ownerNewLeadSms(name, business, phone, input.canPay, page, input.gbp),
     });
     ownerSid = owner.sid || null;
+    // A profile link too long to share the alert's segment follows on its own.
+    for (const extra of more) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: extra });
   } catch (err) {
     console.error("[website-design-lead] owner ping failed:", err);
   }
