@@ -14,6 +14,7 @@ import {
   mediaUrlsFromForm,
   relayOwnerReply,
 } from "@/lib/websiteDesignLeads";
+import { findSignupTextByPhone, forwardSignupReplyToOwner } from "@/lib/primebarberSignupTexts";
 
 export const maxDuration = 30;
 
@@ -56,6 +57,11 @@ export async function POST(request: NextRequest) {
         try {
           const lead = await findLeadByPhone(phone);
           if (lead) await forwardLeadMessageToOwner(lead, body, media);
+          else {
+            // Barber we texted a Prime Barber signup nudge (not a website-design lead).
+            const signup = await findSignupTextByPhone(phone);
+            if (signup) await forwardSignupReplyToOwner(signup, body, media.length);
+          }
         } catch (err) {
           console.error("[sms-inbound] forward to owner failed:", err);
         }
