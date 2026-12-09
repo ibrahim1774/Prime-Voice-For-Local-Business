@@ -370,7 +370,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const name = (input.name || "").trim().slice(0, 80);
   const page = (input.page || "").slice(0, 200);
   const bookingLink = (input.bookingLink || "").trim().slice(0, 500);
-  const apptMs = input.appointment ? Date.parse(input.appointment) : NaN;
+  const apptMs = input.appointment ? new Date(input.appointment).getTime() : NaN;
   const appointment = Number.isFinite(apptMs) ? new Date(apptMs).toISOString() : null;
   const profile = cleanProfileLink(input.profile);
   const q = sql();
@@ -542,7 +542,13 @@ export async function relayOwnerReply(
         SELECT id, phone, name, business, can_pay, created_at, last_inbound_at
         FROM website_design_leads WHERE phone LIKE ${"%" + tag[1]}
         ORDER BY created_at DESC LIMIT 1`) as any[];
-      if (rows[0]) {
+      // Prime Barber signup repliers share the @last4 / "most recent" routing.
+      const sb = await (await import("./primebarberSignupTexts")).latestSignupInbound(tag[1]).catch(() => null);
+      const leadAt = rows[0] ? new Date(rows[0].last_inbound_at || rows[0].created_at).getTime() : -Infinity;
+      if (sb && new Date(sb.at).getTime() > leadAt) {
+        target = signupAsLead(sb);
+        body = body.slice(tag[0].length).trim();
+      } else if (rows[0]) {
         target = rows[0];
         body = body.slice(tag[0].length).trim();
       }
@@ -554,6 +560,10 @@ export async function relayOwnerReply(
       FROM website_design_leads
       ORDER BY COALESCE(last_inbound_at, created_at) DESC LIMIT 1`) as any[];
     target = rows[0] || null;
+    // Most recent inbound sender across website-design leads AND Prime Barber signups.
+    const sb = await (await import("./primebarberSignupTexts")).latestSignupInbound().catch(() => null);
+    const leadAt = target ? new Date(target.last_inbound_at || target.created_at).getTime() : -Infinity;
+    if (sb && new Date(sb.at).getTime() > leadAt) target = signupAsLead(sb);
   }
   if (!target) return { sentTo: null, note: "No website-design lead to reply to yet." };
   if (!body && !mediaUrls.length) return { sentTo: target, note: "Empty message — nothing sent." };
@@ -567,8 +577,15 @@ export async function relayOwnerReply(
     VALUES (${target.phone}, 'out', ${body || "(photo)"}, ${msg.sid || null}, true)`;
   if (target.id) {
     await q`UPDATE website_design_leads SET last_owner_reply_at = now() WHERE id = ${target.id}`;
+  } else if (target.business.startsWith(SIGNUP_LABEL)) {
+    await (await import("./primebarberSignupTexts")).markSignupOwnerReply(target.phone).catch(() => {});
   }
   return { sentTo: target, note: `Sent to ${target.business} (${target.phone})` };
+}
+
+const SIGNUP_LABEL = "Prime Barber signup";
+function signupAsLead(sb: { phone: string; shop_name: string; at: string }): WebsiteDesignLead {
+  return { id: 0, phone: sb.phone, name: "", business: `${SIGNUP_LABEL}${sb.shop_name ? " " + sb.shop_name : ""}`, can_pay: true, created_at: sb.at, last_inbound_at: sb.at };
 }
 
 export const isOwnerNumber = (phone: string | null) =>
