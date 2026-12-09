@@ -66,14 +66,17 @@ export function secretMatches(given: string | null | undefined, expected: string
 
 export type TwilioFailure = { status: number; code: number | null };
 
-export type FailureClass = "opted_out" | "invalid_number" | "retryable" | "permanent";
+export type FailureClass = "opted_out" | "invalid_number" | "retryable" | "unknown" | "permanent";
 
 export function classifyTwilioFailure(f: TwilioFailure): FailureClass {
   if (f.code === 21610) return "opted_out";
   // 21211 invalid To, 21214 To not reachable, 21612 can't route, 21614 not a
   // mobile number, 21408 region not enabled, 21217 no match for To.
   if (f.code !== null && [21211, 21214, 21217, 21408, 21612, 21614].includes(f.code)) return "invalid_number";
-  if (f.status === 429 || f.status >= 500 || f.status === 0) return "retryable";
+  // Only an HTTP response of 429/5xx proves Twilio did not accept the message.
+  if (f.status === 429 || f.status >= 500) return "retryable";
+  // status 0 = network error / timeout / abort: Twilio may have accepted it.
+  if (f.status === 0) return "unknown";
   return "permanent";
 }
 
@@ -120,6 +123,8 @@ export async function runSignupText(req: SignupRequest, d: SignupDeps): Promise<
   }
   if (cls === "retryable") {
     await d.release(id); // caller may retry
+  } else if (cls === "unknown") {
+    await d.mark(id, "unknown", { code: res.failure.code }); // never risk a double text
   } else {
     await d.mark(id, "failed", { code: res.failure.code });
   }
