@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, after } from "next/server";
-import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError } from "@/lib/websiteDesignLeads";
+import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError, cleanProfileLink } from "@/lib/websiteDesignLeads";
 import { sql, twilio, twilioEnv } from "@/lib/dialer/core";
 
 export const maxDuration = 60;
@@ -49,6 +49,9 @@ export async function POST(request: NextRequest) {
       applicant: body?.applicant && typeof body.applicant === "object" ? body.applicant : null,
       appointment,
       niche,
+      // lead.primehub.dev/cookie: Instagram, Facebook or Google Business
+      // Profile link. Re-checked (http(s), 300 max) in createWebsiteDesignLead.
+      profile: appointment ? cleanProfileLink(body?.profile) : "",
     });
     // Booked calls (lead.primehub.dev): no automated text to the customer for
     // now (owner, 2026-12-06). The owner alert still goes out from
