@@ -319,7 +319,14 @@ export const ownerBookingAlertTexts = (opts: {
   const when = fmtSlot(appointmentIso, OWNER_TZ);
   const head = (b: string) => (niche ? `${nicheHead(niche, tag)}: ${when} | ${who} | ${b} | ${phone}` : `RE website call: ${when} | ${who} | ${b} | ${phone}`);
   const one = fitSmsWhole((b) => `${head(b)}\nProfile: ${profile}`, business);
-  return one ? [one] : [base, asciiSms(`Profile for ${phone}: ${profile}`)];
+  if (one) return [one];
+  // Every text to the owner stays one 160 char segment. Share links often carry
+  // long tracking (?igsh=...); drop it first, then the prefix, before giving up.
+  const short = profile.replace(/[?#].*$/, "");
+  const second = [`Profile for ${phone}: ${profile}`, `Profile for ${phone}: ${short}`, `Profile: ${short}`, short]
+    .map(asciiSms)
+    .find((t) => t.length <= SMS_MAX);
+  return [base, second ?? asciiSms(short)];
 };
 
 export class SlotTakenError extends Error {

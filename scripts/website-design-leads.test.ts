@@ -73,6 +73,18 @@ assert.equal(split.length, 2);
 assert.equal(split[0], `Cookie shop site call ($29 page): Sat Dec 12 at 3:00pm EST | Jane Doe | Sweet Crumbs Bakery | ${phone}`);
 assert.equal(split[1], `Profile for ${phone}: ${longLink}`);
 
+// Every owner text is one 160 char segment, even with a very long share link.
+const igLink = "https://www.instagram.com/sweetcrumbsbakery?igsh=" + "a".repeat(140);
+const ig = ownerBookingAlertTexts({
+  niche: "cookie shop", name: "Jane Doe", business: "Sweet Crumbs Bakery", phone, appointmentIso: slot, tag: "$29 page", profile: igLink,
+});
+assert.equal(ig.length, 2);
+assert.equal(ig[1], `Profile for ${phone}: https://www.instagram.com/sweetcrumbsbakery`);
+const huge = "https://example.com/" + "b".repeat(200);
+const hugeTexts = ownerBookingAlertTexts({ niche: "cookie shop", name: "Jane Doe", business: "X", phone, appointmentIso: slot, profile: huge });
+for (const t of [...ig, ...split, ...paid, ...free]) assert.ok(t.length <= SMS_MAX, `${t.length}: ${t}`);
+assert.equal(hugeTexts.length, 2); // a link that can't fit any way is still sent whole, never cut
+
 // Customer text never carries a tag (it doesn't take one).
 assert.ok(!nicheBookingOpenerSms("cookie shop", "Jane Doe", slot, "America/New_York").includes("page)"));
 
