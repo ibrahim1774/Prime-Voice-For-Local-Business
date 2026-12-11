@@ -248,12 +248,13 @@ export const LEAD_BOOKING_OPENER_DELAY_MS = 8_000;
 export const cleanNiche = (v: unknown): string =>
   typeof v === "string" ? v.toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 24) : "";
 const capFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-// Which page a booking came from, for the owner alert only ("$29 page",
+// Which page a booking came from, for the owner alert only ("$29 page";
 // "no price page"). Letters, digits, $ and spaces, 16 max; "" when none.
 // Never goes in a text to the customer.
 export const cleanLeadTag = (v: unknown): string =>
   typeof v === "string" ? v.replace(/[^A-Za-z0-9$ ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 16).trim() : "";
-const nicheHead = (niche: string, tag: string) => `${capFirst(niche)} site call${tag ? ` (${tag})` : ""}`;
+// "Cookie site call $29 page: ..." (owner, 2026-12-11: short, no parentheses).
+const nicheHead = (niche: string, tag: string) => `${capFirst(niche)} site call${tag ? ` ${tag}` : ""}`;
 // With a tag, the business name shrinks first as always; if the alert still
 // won't fit one segment the tag is dropped rather than cutting the phone off.
 export const ownerNicheBookingSms = (niche: string, name: string, business: string, phone: string, appointmentIso: string, tag = "") => {
@@ -356,9 +357,9 @@ export const displayLink = (link: string): string => {
 };
 
 // Owner alert(s) for a site lead, each one 160 char segment, plain ASCII:
-//   "Cookiesite lead ($29): Jane | +15555550123 | instagram.com/janescookies"
+//   "Cookiesite lead $29: Jane | +15555550123 | instagram.com/janescookies"
 // The phone and the link are never cut. To make room the name shrinks first,
-// then the "($29)" tag goes, then the name. If the link still can't share
+// then the " $29" goes, then the name. If the link still can't share
 // a text with the phone, the alert goes without it and the link follows in a
 // second text. A link too long for any text is never cut either: the second
 // text says it is on the lead instead.
@@ -368,8 +369,8 @@ export const ownerSiteLeadTexts = (opts: { niche: string; name: string; phone: s
   const tag = cleanLeadTag(opts.tag);
   const link = displayLink(opts.profile);
   // "Cookiesite lead": one word, so it can't be mixed up with the /cookie and
-  // /cookie29 call alerts ("Cookie shop site call ..."). Never dropped.
-  const head = (t: string) => `${capFirst(niche.replace(/ /g, ""))}site lead${t ? ` (${t})` : ""}`;
+  // /cookie29 call alerts ("Cookie site call ..."). Never dropped.
+  const head = (t: string) => `${capFirst(niche.replace(/ /g, ""))}site lead${t ? ` ${t}` : ""}`;
   const build = (t: string, withLink: boolean) => (n: string) =>
     `${head(t)}: ${n ? `${n} | ` : ""}${phone}${withLink && link ? ` | ${link}` : ""}`;
   const name = asciiSms(opts.name);
