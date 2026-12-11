@@ -4,7 +4,8 @@ import { createWebsiteDesignLead, cleanNiche, cleanProfileLink, cleanLeadTag } f
 // lead.primehub.dev/cookiesite: no call booking. The owner says yes to $29 a
 // month if they like the site, we build it, and Ibrahim texts it to them
 // himself from iMessage. So this saves the lead (website_design_leads with
-// kind "cookie site", profile_link and page, plus the dialer lead) and texts
+// kind "cookie site", profile_link and page (the page URL keeps the
+// utm_campaign / utm_content of the ad), plus the dialer lead) and texts
 // ONLY the owner alert. There is deliberately no customer text here, now or
 // later: no sendLeadOpener, no after().
 //

@@ -356,9 +356,9 @@ export const displayLink = (link: string): string => {
 };
 
 // Owner alert(s) for a site lead, each one 160 char segment, plain ASCII:
-//   "Cookie site lead ($29 yes): Jane | +15555550123 | instagram.com/janescookies"
+//   "Cookiesite lead ($29): Jane | +15555550123 | instagram.com/janescookies"
 // The phone and the link are never cut. To make room the name shrinks first,
-// then the "($29 yes)" tag goes, then the name. If the link still can't share
+// then the "($29)" tag goes, then the name. If the link still can't share
 // a text with the phone, the alert goes without it and the link follows in a
 // second text. A link too long for any text is never cut either: the second
 // text says it is on the lead instead.
@@ -367,7 +367,9 @@ export const ownerSiteLeadTexts = (opts: { niche: string; name: string; phone: s
   const niche = cleanNiche(opts.niche) || "website";
   const tag = cleanLeadTag(opts.tag);
   const link = displayLink(opts.profile);
-  const head = (t: string) => `${capFirst(niche)} site lead${t ? ` (${t})` : ""}`;
+  // "Cookiesite lead": one word, so it can't be mixed up with the /cookie and
+  // /cookie29 call alerts ("Cookie shop site call ..."). Never dropped.
+  const head = (t: string) => `${capFirst(niche.replace(/ /g, ""))}site lead${t ? ` (${t})` : ""}`;
   const build = (t: string, withLink: boolean) => (n: string) =>
     `${head(t)}: ${n ? `${n} | ` : ""}${phone}${withLink && link ? ` | ${link}` : ""}`;
   const name = asciiSms(opts.name);

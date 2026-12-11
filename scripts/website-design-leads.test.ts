@@ -100,34 +100,34 @@ assert.equal(displayLink("https://maps.app.goo.gl/AbC123"), "maps.app.goo.gl/AbC
 assert.equal(displayLink("not a link"), "");
 
 const site = (o: Partial<Parameters<typeof ownerSiteLeadTexts>[0]>) =>
-  ownerSiteLeadTexts({ niche: "cookie", name: "Jane", phone, profile: "https://instagram.com/janescookies", tag: "$29 yes", ...o });
+  ownerSiteLeadTexts({ niche: "cookie", name: "Jane", phone, profile: "https://instagram.com/janescookies", tag: "$29", ...o });
 const siteTexts: string[] = [];
 const keep = (t: string[]) => (siteTexts.push(...t), t);
 
 // Normal alert.
-assert.deepEqual(keep(site({})), [`Cookie site lead ($29 yes): Jane | ${phone} | instagram.com/janescookies`]);
+assert.deepEqual(keep(site({})), [`Cookiesite lead ($29): Jane | ${phone} | instagram.com/janescookies`]);
 // Share link with tracking: shown short, still whole.
 assert.deepEqual(keep(site({ profile: "https://www.instagram.com/janescookies?igsh=MXRhb2xqZ3J6" })), [
-  `Cookie site lead ($29 yes): Jane | ${phone} | instagram.com/janescookies`,
+  `Cookiesite lead ($29): Jane | ${phone} | instagram.com/janescookies`,
 ]);
 // No name: the name part just goes.
-assert.deepEqual(keep(site({ name: "" })), [`Cookie site lead ($29 yes): ${phone} | instagram.com/janescookies`]);
+assert.deepEqual(keep(site({ name: "" })), [`Cookiesite lead ($29): ${phone} | instagram.com/janescookies`]);
 
 // Long name: the name shrinks first, tag, phone and link stay whole.
 const longSiteName = "Jane Alexandra Montgomery Wellington Smythe of the Old Baltimore Cookie Company Inc";
 const ln = keep(site({ name: longSiteName, profile: "https://www.facebook.com/janes.cookies.baltimore.homemade" }));
 assert.equal(ln.length, 1);
-assert.ok(ln[0].startsWith("Cookie site lead ($29 yes): Jane"), ln[0]);
+assert.ok(ln[0].startsWith("Cookiesite lead ($29): Jane"), ln[0]);
 assert.ok(ln[0].endsWith(`| ${phone} | facebook.com/janes.cookies.baltimore.homemade`), ln[0]);
 assert.ok(!ln[0].includes(longSiteName), ln[0]); // the name was shortened
 
 // Longer link: name at its shortest still doesn't fit with the tag, so the tag goes.
-// Shown as 112 chars: fits with a 6 char name only once "($29 yes)" is gone.
-const midLink = "https://www.facebook.com/" + "janescookiesbaltimore".repeat(5).slice(0, 99);
-assert.equal(displayLink(midLink).length, 112);
+// Shown as 115 chars: fits with a 6 char name only once "($29)" is gone.
+const midLink = "https://www.facebook.com/" + "janescookiesbaltimore".repeat(5).slice(0, 102);
+assert.equal(displayLink(midLink).length, 115);
 const noTag = keep(site({ name: longSiteName, profile: midLink }));
 assert.equal(noTag.length, 1);
-assert.ok(noTag[0].startsWith("Cookie site lead: "), noTag[0]);
+assert.ok(noTag[0].startsWith("Cookiesite lead: "), noTag[0]);
 assert.ok(noTag[0].endsWith(`${phone} | ${displayLink(midLink)}`), noTag[0]);
 
 // Long link that can't share a text with the phone: alert without it, link
@@ -135,7 +135,7 @@ assert.ok(noTag[0].endsWith(`${phone} | ${displayLink(midLink)}`), noTag[0]);
 const gmaps = "https://www.google.com/maps/place/Janes+Homemade+Cookies+and+Bakery+of+Baltimore/@39.2904,-76.6122,17z/data=!3m1!4b1!4m6!3m5!1s0x89c803:0x1a2b3c";
 const split2 = keep(site({ profile: gmaps }));
 assert.equal(split2.length, 2);
-assert.equal(split2[0], `Cookie site lead ($29 yes): Jane | ${phone}`);
+assert.equal(split2[0], `Cookiesite lead ($29): Jane | ${phone}`);
 assert.equal(split2[1], `Link for ${phone}: ${displayLink(gmaps)}`);
 assert.ok(!split2[1].includes("https://") && split2[1].endsWith("1s0x89c803:0x1a2b3c"));
 
@@ -143,7 +143,7 @@ assert.ok(!split2[1].includes("https://") && split2[1].endsWith("1s0x89c803:0x1a
 const huge2 = "https://example.com/" + "c".repeat(200);
 const hugeSite = keep(site({ profile: huge2 }));
 assert.equal(hugeSite.length, 2);
-assert.equal(hugeSite[0], `Cookie site lead ($29 yes): Jane | ${phone}`);
+assert.equal(hugeSite[0], `Cookiesite lead ($29): Jane | ${phone}`);
 assert.ok(!hugeSite[1].includes("example.com"), hugeSite[1]);
 
 // Every owner text is one plain 160 char segment.
