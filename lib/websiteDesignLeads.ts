@@ -242,8 +242,19 @@ export const LEAD_BOOKING_OPENER_DELAY_MS = 8_000;
 export const cleanNiche = (v: unknown): string =>
   typeof v === "string" ? v.toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 24) : "";
 const capFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-export const ownerNicheBookingSms = (niche: string, name: string, business: string, phone: string, appointmentIso: string) =>
-  fitSms((b) => `${capFirst(niche)} site call: ${fmtSlot(appointmentIso, OWNER_TZ)} | ${asciiSms(name) || "no name"} | ${b} | ${phone}`, business);
+// Which page a booking came from, for the owner alert only ("$29 page",
+// "no price page"). Letters, digits, $ and spaces, 16 max; "" when none.
+// Never goes in a text to the customer.
+export const cleanLeadTag = (v: unknown): string =>
+  typeof v === "string" ? v.replace(/[^A-Za-z0-9$ ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 16).trim() : "";
+const nicheHead = (niche: string, tag: string) => `${capFirst(niche)} site call${tag ? ` (${tag})` : ""}`;
+// With a tag, the business name shrinks first as always; if the alert still
+// won't fit one segment the tag is dropped rather than cutting the phone off.
+export const ownerNicheBookingSms = (niche: string, name: string, business: string, phone: string, appointmentIso: string, tag = "") => {
+  const t = cleanLeadTag(tag);
+  const build = (h: string) => (b: string) => `${h}: ${fmtSlot(appointmentIso, OWNER_TZ)} | ${asciiSms(name) || "no name"} | ${b} | ${phone}`;
+  return (t && fitSmsWhole(build(nicheHead(niche, t)), business)) || fitSms(build(nicheHead(niche, "")), business);
+};
 // Confirms the time and asks for something to build the site from, in one
 // segment. Drops pieces in order until it fits: the niche words, then the name.
 export const nicheBookingOpenerSms = (niche: string, name: string, appointmentIso: string, tz: string) => {
@@ -294,16 +305,19 @@ export const ownerBookingAlertTexts = (opts: {
   phone: string;
   appointmentIso: string;
   profile?: string;
+  // Niche bookings only: which page it came from, e.g. "$29 page".
+  tag?: string;
 }): string[] => {
   const { niche, name, business, phone, appointmentIso } = opts;
+  const tag = niche ? cleanLeadTag(opts.tag) : "";
   const base = niche
-    ? ownerNicheBookingSms(niche, name, business, phone, appointmentIso)
+    ? ownerNicheBookingSms(niche, name, business, phone, appointmentIso, tag)
     : ownerBookingLeadSms(name, business, phone, appointmentIso);
   const profile = cleanProfileLink(opts.profile);
   if (!profile) return [base];
   const who = asciiSms(name) || "no name";
   const when = fmtSlot(appointmentIso, OWNER_TZ);
-  const head = (b: string) => (niche ? `${capFirst(niche)} site call: ${when} | ${who} | ${b} | ${phone}` : `RE website call: ${when} | ${who} | ${b} | ${phone}`);
+  const head = (b: string) => (niche ? `${nicheHead(niche, tag)}: ${when} | ${who} | ${b} | ${phone}` : `RE website call: ${when} | ${who} | ${b} | ${phone}`);
   const one = fitSmsWhole((b) => `${head(b)}\nProfile: ${profile}`, business);
   return one ? [one] : [base, asciiSms(`Profile for ${phone}: ${profile}`)];
 };
@@ -351,6 +365,9 @@ export interface CreateLeadInput {
   // lead.primehub.dev/cookie: Instagram, Facebook or Google Business Profile
   // link. Goes in the owner alert and on the dialer lead's notes.
   profile?: string;
+  // lead.primehub.dev/<niche>: which page booked ("$29 page"). Owner alert
+  // and the dialer lead's first note only, never the customer's text.
+  tag?: string;
 }
 
 export interface CreateLeadResult {
@@ -373,6 +390,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const apptMs = input.appointment ? Date.parse(input.appointment) : NaN;
   const appointment = Number.isFinite(apptMs) ? new Date(apptMs).toISOString() : null;
   const profile = cleanProfileLink(input.profile);
+  const tag = input.niche ? cleanLeadTag(input.tag) : "";
   const q = sql();
 
   // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
@@ -399,9 +417,10 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // of whatever is there (newest first, like call notes), never replacing the
   // owner's own notes, and not added twice.
   const profileNote = profile ? `Profile: ${profile}` : "";
+  const sourceNote = `Website design lead (primehub.dev${tag ? `, ${tag}` : ""})`;
   await q`
     INSERT INTO dialer_leads (phone, name, business, status, notes)
-    VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\nWebsite design lead (primehub.dev)` : "Website design lead (primehub.dev)"})
+    VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\n${sourceNote}` : sourceNote})
     ON CONFLICT (phone) DO UPDATE SET name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE dialer_leads.name END, business = EXCLUDED.business,
       notes = CASE
         WHEN ${profileNote}::text = '' OR position(${profileNote}::text in dialer_leads.notes) > 0 THEN dialer_leads.notes
@@ -430,7 +449,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   let ownerSid: string | null = null;
   try {
     const [first, ...more] = appointment
-      ? ownerBookingAlertTexts({ niche: input.niche, name, business, phone, appointmentIso: appointment, profile })
+      ? ownerBookingAlertTexts({ niche: input.niche, name, business, phone, appointmentIso: appointment, profile, tag })
       : [];
     const owner = await twilio("/Messages.json", {
       To: OWNER_ALERT_NUMBER,
