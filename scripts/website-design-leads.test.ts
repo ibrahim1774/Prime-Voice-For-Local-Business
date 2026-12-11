@@ -10,7 +10,7 @@ import {
   SMS_MAX,
 } from "../lib/websiteDesignLeads";
 
-// Fri Dec 12 2026, 3:00pm Eastern.
+// Sat Dec 12 2026, 3:00pm Eastern.
 const slot = "2026-12-12T20:00:00.000Z";
 const phone = "+15555550123";
 
