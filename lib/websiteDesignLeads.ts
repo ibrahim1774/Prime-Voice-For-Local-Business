@@ -69,6 +69,12 @@ export async function ensureLeadSchema() {
   await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS appointment_at timestamptz`;
   await sql()`CREATE UNIQUE INDEX IF NOT EXISTS website_design_leads_appt_uq ON website_design_leads (appointment_at) WHERE appointment_at IS NOT NULL`;
   await sql()`CREATE INDEX IF NOT EXISTS website_design_leads_phone_idx ON website_design_leads (phone, created_at)`;
+  // The Instagram, Facebook, Google Business Profile or website link a
+  // lead.primehub.dev page collected, so a later job can read it without
+  // parsing dialer notes. kind marks leads that are not call bookings, e.g.
+  // "cookie site" from lead.primehub.dev/cookiesite ('' for everything else).
+  await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS profile_link text NOT NULL DEFAULT ''`;
+  await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT ''`;
   ready = true;
 }
 
@@ -242,12 +248,13 @@ export const LEAD_BOOKING_OPENER_DELAY_MS = 8_000;
 export const cleanNiche = (v: unknown): string =>
   typeof v === "string" ? v.toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 24) : "";
 const capFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-// Which page a booking came from, for the owner alert only ("$29 page",
+// Which page a booking came from, for the owner alert only ("$29 page";
 // "no price page"). Letters, digits, $ and spaces, 16 max; "" when none.
 // Never goes in a text to the customer.
 export const cleanLeadTag = (v: unknown): string =>
   typeof v === "string" ? v.replace(/[^A-Za-z0-9$ ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 16).trim() : "";
-const nicheHead = (niche: string, tag: string) => `${capFirst(niche)} site call${tag ? ` (${tag})` : ""}`;
+// "Cookie site call $29 page: ..." (owner, 2026-12-11: short, no parentheses).
+const nicheHead = (niche: string, tag: string) => `${capFirst(niche)} site call${tag ? ` ${tag}` : ""}`;
 // With a tag, the business name shrinks first as always; if the alert still
 // won't fit one segment the tag is dropped rather than cutting the phone off.
 export const ownerNicheBookingSms = (niche: string, name: string, business: string, phone: string, appointmentIso: string, tag = "") => {
@@ -329,6 +336,70 @@ export const ownerBookingAlertTexts = (opts: {
   return [base, second ?? asciiSms(short)];
 };
 
+// ── lead.primehub.dev/cookiesite (no call: we build the site and Ibrahim
+// texts it to them himself from iMessage) ────────────────────────────────────
+// These leads never get an automated text from this number. The route for
+// them (app/api/website-design-lead/site) has no opener code at all, and
+// sendsCustomerOpener() below says no for the "site" variant as a backstop.
+
+// The link as the owner reads it: no https://, no www., no ?query or #hash,
+// no trailing slash ("instagram.com/janescookies"). The query stays when it is
+// the whole address (a Google Maps ?cid= link, or a bare host with ?id=), so
+// the text never points somewhere else. The full link is saved on the lead.
+export const displayLink = (link: string): string => {
+  const clean = cleanProfileLink(link);
+  if (!clean) return "";
+  const u = new URL(clean);
+  const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+  const path = u.pathname.replace(/\/+$/, "");
+  const needsQuery = !!u.search && (!path || (/(^|\.)google\.[a-z.]+$/.test(host) && /^\/(maps|search)\b/.test(path)));
+  return `${host}${path}${needsQuery ? u.search : ""}`;
+};
+
+// Owner alert(s) for a site lead, each one 160 char segment, plain ASCII:
+//   "Cookiesite lead $29: Jane | +15555550123 | instagram.com/janescookies"
+// The phone and the link are never cut. To make room the name shrinks first,
+// then the " $29" goes, then the name. If the link still can't share
+// a text with the phone, the alert goes without it and the link follows in a
+// second text. A link too long for any text is never cut either: the second
+// text says it is on the lead instead.
+export const ownerSiteLeadTexts = (opts: { niche: string; name: string; phone: string; profile: string; tag?: string }): string[] => {
+  const { phone } = opts;
+  const niche = cleanNiche(opts.niche) || "website";
+  const tag = cleanLeadTag(opts.tag);
+  const link = displayLink(opts.profile);
+  // "Cookiesite lead": one word, so it can't be mixed up with the /cookie and
+  // /cookie29 call alerts ("Cookie site call ..."). Never dropped.
+  const head = (t: string) => `${capFirst(niche.replace(/ /g, ""))}site lead${t ? ` ${t}` : ""}`;
+  const build = (t: string, withLink: boolean) => (n: string) =>
+    `${head(t)}: ${n ? `${n} | ` : ""}${phone}${withLink && link ? ` | ${link}` : ""}`;
+  const name = asciiSms(opts.name);
+  const tries = (withLink: boolean) => [
+    () => fitSmsWhole(build(tag, withLink), name),
+    () => fitSmsWhole(build("", withLink), name),
+    () => fitSmsWhole(build("", withLink), ""),
+  ];
+  for (const t of tries(true)) {
+    const out = t();
+    if (out) return [out];
+  }
+  let alert = "";
+  for (const t of tries(false)) {
+    alert = t() || "";
+    if (alert) break;
+  }
+  alert = alert || asciiSms(`${head("")}: ${phone}`);
+  if (!link) return [alert];
+  const second = [`Link for ${phone}: ${link}`, link].map(asciiSms).find((t) => t.length <= SMS_MAX);
+  return [alert, second ?? asciiSms(`Link for ${phone} is too long to text. It's saved on the lead.`)];
+};
+
+// Whether the route texts the customer an opener after their lead is saved.
+// Same rules the route always had, pulled out so they can be tested; the
+// "site" variant (lead.primehub.dev/cookiesite) never gets one.
+export const sendsCustomerOpener = (o: { variant: string; duplicate: boolean; canPay: boolean; appointment: string | null; sendBookingText: boolean }) =>
+  o.variant !== "site" && !o.duplicate && o.canPay && (!o.appointment || o.sendBookingText);
+
 export class SlotTakenError extends Error {
   constructor() {
     super("Slot taken");
@@ -375,6 +446,9 @@ export interface CreateLeadInput {
   // lead.primehub.dev/<niche>: which page booked ("$29 page"). Owner alert
   // and the dialer lead's first note only, never the customer's text.
   tag?: string;
+  // "site" = lead.primehub.dev/cookiesite: no call, no customer text, its own
+  // owner alert (ownerSiteLeadTexts). Uses niche, profile and tag above.
+  kind?: "site";
 }
 
 export interface CreateLeadResult {
@@ -398,6 +472,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const appointment = Number.isFinite(apptMs) ? new Date(apptMs).toISOString() : null;
   const profile = cleanProfileLink(input.profile);
   const tag = input.niche ? cleanLeadTag(input.tag) : "";
+  const site = input.kind === "site";
+  const kind = site ? `${cleanNiche(input.niche) || "website"} site` : "";
   const q = sql();
 
   // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
@@ -413,8 +489,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
 
   try {
     await q`
-      INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at)
-      VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz)`;
+      INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at, profile_link, kind)
+      VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz, ${profile}, ${kind})`;
   } catch (err: any) {
     if (appointment && (err?.code === "23505" || /website_design_leads_appt_uq/.test(String(err?.message)))) throw new SlotTakenError();
     throw err;
@@ -424,7 +500,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // of whatever is there (newest first, like call notes), never replacing the
   // owner's own notes, and not added twice.
   const profileNote = profile ? `Profile: ${profile}` : "";
-  const sourceNote = `Website design lead (primehub.dev${tag ? `, ${tag}` : ""})`;
+  const sourceNote = `Website design lead (primehub.dev${kind ? `, ${kind}` : ""}${tag ? `, ${tag}` : ""})`;
   await q`
     INSERT INTO dialer_leads (phone, name, business, status, notes)
     VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\n${sourceNote}` : sourceNote})
@@ -455,7 +531,9 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // lock screen without any new wording.
   let ownerSid: string | null = null;
   try {
-    const [first, ...more] = appointment
+    const [first, ...more] = site
+      ? ownerSiteLeadTexts({ niche: input.niche || "", name, phone, profile, tag })
+      : appointment
       ? ownerBookingAlertTexts({ niche: input.niche, name, business, phone, appointmentIso: appointment, profile, tag })
       : [];
     const owner = await twilio("/Messages.json", {
@@ -480,7 +558,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // — a pause so it reads like a person getting to it, not an autoresponder.
   // The route schedules it with next/server after() so the form gets its
   // response immediately.
-  return { ok: true, phone, duplicate: false, leadSms: input.canPay ? "scheduled" : null, ownerSms: ownerSid };
+  return { ok: true, phone, duplicate: false, leadSms: input.canPay && !site ? "scheduled" : null, ownerSms: ownerSid };
 }
 
 // 30s (owner, 2026-09-18; was 7s). The route's maxDuration is 60s and the
