@@ -8,6 +8,9 @@ import {
   ownerNicheBookingSms,
   nicheBookingOpenerSms,
   SMS_MAX,
+  displayLink,
+  ownerSiteLeadTexts,
+  sendsCustomerOpener,
 } from "../lib/websiteDesignLeads";
 
 // Sat Dec 12 2026, 3:00pm Eastern.
@@ -88,7 +91,83 @@ assert.equal(hugeTexts.length, 2); // a link that can't fit any way is still sen
 // Customer text never carries a tag (it doesn't take one).
 assert.ok(!nicheBookingOpenerSms("cookie shop", "Jane Doe", slot, "America/New_York").includes("page)"));
 
+// ── lead.primehub.dev/cookiesite: site leads (no call) ──
+assert.equal(displayLink("https://www.instagram.com/janescookies/?igsh=abc123#x"), "instagram.com/janescookies");
+assert.equal(displayLink("https://janescookies.com/"), "janescookies.com");
+assert.equal(displayLink("http://Shop.Example.co.uk/menu"), "shop.example.co.uk/menu");
+assert.equal(displayLink("https://www.google.com/maps?cid=12345"), "google.com/maps?cid=12345"); // the query IS the address
+assert.equal(displayLink("https://maps.app.goo.gl/AbC123"), "maps.app.goo.gl/AbC123");
+assert.equal(displayLink("not a link"), "");
+
+const site = (o: Partial<Parameters<typeof ownerSiteLeadTexts>[0]>) =>
+  ownerSiteLeadTexts({ niche: "cookie", name: "Jane", phone, profile: "https://instagram.com/janescookies", tag: "$29 yes", ...o });
+const siteTexts: string[] = [];
+const keep = (t: string[]) => (siteTexts.push(...t), t);
+
+// Normal alert.
+assert.deepEqual(keep(site({})), [`Cookie site lead ($29 yes): Jane | ${phone} | instagram.com/janescookies`]);
+// Share link with tracking: shown short, still whole.
+assert.deepEqual(keep(site({ profile: "https://www.instagram.com/janescookies?igsh=MXRhb2xqZ3J6" })), [
+  `Cookie site lead ($29 yes): Jane | ${phone} | instagram.com/janescookies`,
+]);
+// No name: the name part just goes.
+assert.deepEqual(keep(site({ name: "" })), [`Cookie site lead ($29 yes): ${phone} | instagram.com/janescookies`]);
+
+// Long name: the name shrinks first, tag, phone and link stay whole.
+const longSiteName = "Jane Alexandra Montgomery Wellington Smythe of the Old Baltimore Cookie Company Inc";
+const ln = keep(site({ name: longSiteName, profile: "https://www.facebook.com/janes.cookies.baltimore.homemade" }));
+assert.equal(ln.length, 1);
+assert.ok(ln[0].startsWith("Cookie site lead ($29 yes): Jane"), ln[0]);
+assert.ok(ln[0].endsWith(`| ${phone} | facebook.com/janes.cookies.baltimore.homemade`), ln[0]);
+assert.ok(!ln[0].includes(longSiteName), ln[0]); // the name was shortened
+
+// Longer link: name at its shortest still doesn't fit with the tag, so the tag goes.
+// Shown as 112 chars: fits with a 6 char name only once "($29 yes)" is gone.
+const midLink = "https://www.facebook.com/" + "janescookiesbaltimore".repeat(5).slice(0, 99);
+assert.equal(displayLink(midLink).length, 112);
+const noTag = keep(site({ name: longSiteName, profile: midLink }));
+assert.equal(noTag.length, 1);
+assert.ok(noTag[0].startsWith("Cookie site lead: "), noTag[0]);
+assert.ok(noTag[0].endsWith(`${phone} | ${displayLink(midLink)}`), noTag[0]);
+
+// Long link that can't share a text with the phone: alert without it, link
+// whole in a second text.
+const gmaps = "https://www.google.com/maps/place/Janes+Homemade+Cookies+and+Bakery+of+Baltimore/@39.2904,-76.6122,17z/data=!3m1!4b1!4m6!3m5!1s0x89c803:0x1a2b3c";
+const split2 = keep(site({ profile: gmaps }));
+assert.equal(split2.length, 2);
+assert.equal(split2[0], `Cookie site lead ($29 yes): Jane | ${phone}`);
+assert.equal(split2[1], `Link for ${phone}: ${displayLink(gmaps)}`);
+assert.ok(!split2[1].includes("https://") && split2[1].endsWith("1s0x89c803:0x1a2b3c"));
+
+// Link longer than one text: never cut, the second text says where it is.
+const huge2 = "https://example.com/" + "c".repeat(200);
+const hugeSite = keep(site({ profile: huge2 }));
+assert.equal(hugeSite.length, 2);
+assert.equal(hugeSite[0], `Cookie site lead ($29 yes): Jane | ${phone}`);
+assert.ok(!hugeSite[1].includes("example.com"), hugeSite[1]);
+
+// Every owner text is one plain 160 char segment.
+for (const t of siteTexts) {
+  assert.ok(t.length <= SMS_MAX, `${t.length}: ${t}`);
+  assert.ok(/^[\x20-\x7E\n]*$/.test(t), t);
+}
+
+// No customer text for site leads, ever; every other variant as before.
+const base = { duplicate: false, canPay: true, appointment: null, sendBookingText: false };
+assert.equal(sendsCustomerOpener({ ...base, variant: "site" }), false);
+assert.equal(sendsCustomerOpener({ ...base, variant: "site", sendBookingText: true }), false);
+for (const v of ["", "lead", "barber", "ugc"]) assert.equal(sendsCustomerOpener({ ...base, variant: v }), true, v);
+assert.equal(sendsCustomerOpener({ ...base, variant: "lead", duplicate: true }), false);
+assert.equal(sendsCustomerOpener({ ...base, variant: "lead", canPay: false }), false);
+assert.equal(sendsCustomerOpener({ ...base, variant: "booking", appointment: slot }), false);
+assert.equal(sendsCustomerOpener({ ...base, variant: "booking", appointment: slot, sendBookingText: true }), true);
+
 console.log("website-design-leads tests passed");
 console.log("\nExample owner texts:\n");
 console.log(paid[0] + "\n");
-console.log(free[0]);
+console.log(free[0] + "\n");
+console.log(siteTexts[0] + "\n");
+console.log(ln[0] + "\n");
+console.log(noTag[0] + "\n");
+console.log(split2.join("\n  then: ") + "\n");
+console.log(hugeSite.join("\n  then: "));

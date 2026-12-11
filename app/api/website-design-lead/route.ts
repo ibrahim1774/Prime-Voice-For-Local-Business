@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, after } from "next/server";
-import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError, cleanProfileLink, cleanLeadTag } from "@/lib/websiteDesignLeads";
+import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError, cleanProfileLink, cleanLeadTag, sendsCustomerOpener } from "@/lib/websiteDesignLeads";
 import { sql, twilio, twilioEnv } from "@/lib/dialer/core";
 
 export const maxDuration = 60;
@@ -60,7 +60,7 @@ export async function POST(request: NextRequest) {
     // now (owner, 2026-12-06). The owner alert still goes out from
     // createWebsiteDesignLead. Flip this to bring the confirmation text back.
     const SEND_BOOKING_CUSTOMER_TEXT = false;
-    if (!result.duplicate && canPay && (!appointment || SEND_BOOKING_CUSTOMER_TEXT)) {
+    if (sendsCustomerOpener({ variant, duplicate: result.duplicate, canPay, appointment, sendBookingText: SEND_BOOKING_CUSTOMER_TEXT })) {
       // Respond now; the lead's opener text goes out ~7s later (10s for /lead).
       after(async () => {
         try {
