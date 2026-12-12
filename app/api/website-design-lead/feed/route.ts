@@ -10,15 +10,16 @@ import { ensureLeadSchema } from "@/lib/websiteDesignLeads";
 //   GET ?after=<id>  -> { leads: [...], maxId }   leads with id > after, oldest first, max 50
 //   GET              -> { leads: [], maxId }      just the current newest id (first run seeds from it)
 //
-// Same x-primehub-secret header as the other PrimeHub routes.
+// Its own key: x-leadbot-secret must match LEADBOT_FEED_SECRET (read only, so a
+// leaked key can't send texts or change leads the way PRIMEHUB_LEAD_SECRET can).
 
 export const maxDuration = 15;
 export const dynamic = "force-dynamic";
 
 function authed(request: NextRequest): boolean {
-  const secret = process.env.PRIMEHUB_LEAD_SECRET?.trim();
-  if (!secret) return false;
-  const given = request.headers.get("x-primehub-secret") || "";
+  const secret = process.env.LEADBOT_FEED_SECRET?.trim();
+  if (!secret || secret.length < 24) return false;
+  const given = request.headers.get("x-leadbot-secret") || "";
   return given.length === secret.length && given === secret;
 }
 
