@@ -3,9 +3,10 @@ import { sql } from "@/lib/dialer/core";
 import { ensureLeadSchema } from "@/lib/websiteDesignLeads";
 
 // Read only feed for PrimeHub's lead site builder (a job on Ibrahim's Mac).
-// It polls this about once a minute and builds a demo site for every new lead
-// that came in with a profile link (lead.primehub.dev/cookiesite, /cookie,
-// /cookie29). Nothing here writes, texts or changes a lead.
+// It polls this about once a minute and builds a demo site for every new
+// COOKIE lead that came in with a profile link (lead.primehub.dev/cookiesite,
+// /cookie, /cookie29, /cookie49). Other niches (grooming, salon...) are left
+// out. No phone numbers. Nothing here writes, texts or changes a lead.
 //
 //   GET ?after=<id>  -> { leads: [...], maxId }   leads with id > after, oldest first, max 50
 //   GET              -> { leads: [], maxId }      just the current newest id (first run seeds from it)
@@ -37,9 +38,10 @@ export async function GET(request: NextRequest) {
     const maxId = Number(top[0]?.max ?? 0);
     if (after === null) return NextResponse.json({ leads: [], maxId });
     const rows = (await q`
-      SELECT id, kind, page, name, business, phone, profile_link, created_at
+      SELECT id, kind, page, name, business, profile_link, created_at
       FROM website_design_leads
       WHERE id > ${after} AND profile_link <> ''
+        AND (kind = 'cookie site' OR page ~* '^https?://[^/]+/cookie(site|29|49)?/?([?#]|$)')
       ORDER BY id ASC
       LIMIT 50`) as any[];
     const leads = rows.map((r) => ({
@@ -48,7 +50,6 @@ export async function GET(request: NextRequest) {
       page: String(r.page || ""),
       name: String(r.name || ""),
       business: String(r.business || ""),
-      phone: String(r.phone || ""),
       profile: String(r.profile_link || ""),
       createdAt: new Date(r.created_at).toISOString(),
     }));
