@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createWebsiteDesignLead, cleanNiche, cleanProfileLink, cleanLeadTag } from "@/lib/websiteDesignLeads";
+import { createWebsiteDesignLead, cleanNiche, cleanProfileLink, cleanLeadTag, cleanAttribution } from "@/lib/websiteDesignLeads";
 
 // lead.primehub.dev/cookiesite: no call booking. The owner says yes to $29 a
 // month if they like the site, we build it, and Ibrahim texts it to them
@@ -43,6 +43,9 @@ export async function POST(request: NextRequest) {
       page: String(body?.page ?? ""),
       profile,
       tag: cleanLeadTag(body?.tag),
+      // Which campaign / ad set / ad (lead.primehub.dev). Every variant, no
+      // niche gate: realestate sends it too. Absent from older callers.
+      attribution: cleanAttribution(body?.attribution),
     });
     return NextResponse.json(result);
   } catch (err: any) {

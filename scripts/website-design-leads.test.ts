@@ -11,6 +11,8 @@ import {
   displayLink,
   ownerSiteLeadTexts,
   sendsCustomerOpener,
+  cleanAttribution,
+  ownerSourceText,
 } from "../lib/websiteDesignLeads";
 
 // Sat Dec 12 2026, 3:00pm Eastern.
@@ -167,6 +169,45 @@ assert.equal(sendsCustomerOpener({ ...base, variant: "lead", canPay: false }), f
 assert.equal(sendsCustomerOpener({ ...base, variant: "booking", appointment: slot }), false);
 assert.equal(sendsCustomerOpener({ ...base, variant: "booking", appointment: slot, sendBookingText: true }), true);
 
+// ── Lead source (attribution) ──
+assert.equal(cleanAttribution(undefined), null);
+assert.equal(cleanAttribution("utm_campaign=x"), null);
+assert.deepEqual(cleanAttribution({}), {});
+assert.deepEqual(
+  cleanAttribution({ utm_campaign: " cookie_popup ", ad: "{{ad.name}}", adid: 5, evil: "x", cmp: "a\nb", as: "y".repeat(200) }),
+  { utm_campaign: "cookie_popup", cmp: "a b", as: "y".repeat(120) },
+);
+// No attribution object (older page): no source text at all.
+assert.equal(ownerSourceText(null), null);
+assert.equal(ownerSourceText(undefined), null);
+assert.equal(ownerSourceText({}), "Source: direct");
+assert.equal(ownerSourceText({ fbclick: "1" }), "Source: Meta ad (no tag)");
+assert.equal(ownerSourceText({ utm_source: "facebook", utm_medium: "paid" }), "Source: facebook paid (no campaign tag)");
+// The live ads: utm_campaign + utm_content.
+const live = { utm_source: "facebook", utm_medium: "paid", utm_campaign: "cookie_popup", utm_content: "prettybaked_hosting3", fbclick: "1" };
+assert.equal(ownerSourceText(live), "Source: cookie_popup / prettybaked_hosting3");
+// Future ads: utm first, then the ad set name from the macros.
+assert.equal(
+  ownerSourceText({ ...live, cmp: "Cookie Popup Dec 13", as: "Broad US 25-55", ad: "Pretty Baked hosting 3", adid: "1202" }),
+  "Source: cookie_popup / Broad US 25-55 / prettybaked_hosting3",
+);
+assert.equal(ownerSourceText({ cmp: "Cookie Popup", as: "Broad", ad: "PB 3" }), "Source: Cookie Popup / Broad / PB 3");
+assert.equal(ownerSourceText({ cmpid: "1", asid: "2", adid: "3" }), "Source: 1 / 2 / 3");
+// Long names: campaign then ad set shrink; the ad name stays whole.
+const adName = "Pretty Baked hosting 3 - talking head v2 - feed safe - 15s - Dec 12 relaunch";
+const longSrc = ownerSourceText({ cmp: "C".repeat(120), as: "S".repeat(120), ad: adName })!;
+assert.ok(longSrc.length <= SMS_MAX, longSrc);
+assert.ok(longSrc.endsWith(` / ${adName}`), longSrc);
+assert.ok(longSrc.startsWith("Source: CCCC"), longSrc);
+// Every key at the 120 max still fits one segment.
+const maxed = ownerSourceText({ utm_campaign: "c".repeat(120), as: "s".repeat(120), utm_content: "a".repeat(120) })!;
+assert.ok(maxed.length <= SMS_MAX, String(maxed.length));
+assert.ok(maxed.includes("a".repeat(100)), maxed);
+// Emoji and curly quotes become plain ASCII (one GSM-7 segment).
+const fancy = ownerSourceText({ cmp: "Cookie \u{1F36A} \u2018popup\u2019", ad: "Jane\u2019s ad \u2014 v2" })!;
+assert.ok(/^[\x20-\x7E]+$/.test(fancy), fancy);
+assert.equal(fancy, "Source: Cookie 'popup' / Jane's ad - v2");
+
 console.log("website-design-leads tests passed");
 console.log("\nExample owner texts:\n");
 console.log(paid[0] + "\n");
@@ -175,4 +216,6 @@ console.log(siteTexts[0] + "\n");
 console.log(ln[0] + "\n");
 console.log(noTag[0] + "\n");
 console.log(split2.join("\n  then: ") + "\n");
-console.log(hugeSite.join("\n  then: "));
+console.log(hugeSite.join("\n  then: ") + "\n");
+console.log(ownerSourceText(live) + "\n");
+console.log(longSrc);

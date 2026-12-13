@@ -75,6 +75,10 @@ export async function ensureLeadSchema() {
   // "cookie site" from lead.primehub.dev/cookiesite ('' for everything else).
   await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS profile_link text NOT NULL DEFAULT ''`;
   await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT ''`;
+  // Which Meta campaign / ad set / ad a lead.primehub.dev lead came from
+  // (utm_* and cmp/as/ad params, see cleanAttribution). NULL for leads from
+  // pages that don't send it.
+  await sql()`ALTER TABLE website_design_leads ADD COLUMN IF NOT EXISTS attribution jsonb`;
   ready = true;
 }
 
@@ -394,6 +398,67 @@ export const ownerSiteLeadTexts = (opts: { niche: string; name: string; phone: s
   return [alert, second ?? asciiSms(`Link for ${phone} is too long to text. It's saved on the lead.`)];
 };
 
+// ── Lead source (which ad) ───────────────────────────────────────────────────
+// lead.primehub.dev pages read these off the landing URL and send them as
+// `attribution`. The live ads carry utm_source/medium/campaign/content; newer
+// ads may also carry cmp/as/ad (+ ids) filled by Meta's {{campaign.name}},
+// {{adset.name}}, {{ad.name}} macros. fbclick = '1' marks a Meta ad click.
+export const ATTRIBUTION_KEYS = [
+  "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
+  "cmp", "cmpid", "as", "asid", "ad", "adid", "fbclick",
+] as const;
+export type LeadAttribution = Partial<Record<(typeof ATTRIBUTION_KEYS)[number], string>>;
+// Known keys only, strings only, no control characters, trimmed, 120 max,
+// unfilled "{{...}}" macros dropped. null when the body has no attribution
+// object at all (an older page, or a page that doesn't track it); {} when it
+// has one with nothing in it (a direct visit).
+export const cleanAttribution = (v: unknown): LeadAttribution | null => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const out: LeadAttribution = {};
+  for (const k of ATTRIBUTION_KEYS) {
+    const raw = (v as Record<string, unknown>)[k];
+    if (typeof raw !== "string") continue;
+    const s = raw.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 120).trim();
+    if (s && !/\{\{|\}\}/.test(s)) out[k] = s;
+  }
+  return out;
+};
+// The owner's "Source: ..." follow-up text, its own 160 char segment after the
+// lead alert (the alert itself is unchanged). Campaign / ad set / ad, where
+// the utm_campaign + utm_content the live ads carry come first, then the
+// cmp/as/ad names, then the ids:
+//   "Source: cookie_popup / prettybaked_hosting3"
+//   "Source: Cookie Dec 12 / Broad US / Pretty Baked hosting 3"
+// Too long: the campaign shrinks first, then the ad set, the ad name last.
+// A Meta click with no tags reads "Source: Meta ad (no tag)"; nothing at all
+// reads "Source: direct". null = the page sent no attribution (send nothing).
+export const ownerSourceText = (attr: LeadAttribution | null | undefined): string | null => {
+  if (!attr) return null;
+  const a = cleanAttribution(attr) || {};
+  const pick = (...ks: (keyof LeadAttribution)[]) => asciiSms(ks.map((k) => a[k] || "").find(Boolean) || "");
+  let camp = pick("utm_campaign", "cmp", "cmpid");
+  let set = pick("as", "asid");
+  let ad = pick("utm_content", "ad", "adid");
+  if (!camp && !set && !ad) {
+    const src = pick("utm_source");
+    if (src) return asciiSms(`Source: ${src}${a.utm_medium ? ` ${a.utm_medium}` : ""} (no campaign tag)`).slice(0, SMS_MAX);
+    return a.fbclick ? "Source: Meta ad (no tag)" : "Source: direct";
+  }
+  const build = () => `Source: ${[camp, set, ad].filter(Boolean).join(" / ")}`;
+  const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, Math.max(1, n - 1)).trimEnd() + "~");
+  // Shrink one piece a character at a time down to a floor, in order.
+  for (const [get, setIt, floor] of [
+    [() => camp, (v: string) => (camp = v), 12],
+    [() => set, (v: string) => (set = v), 12],
+    [() => camp, (v: string) => (camp = v), 4],
+    [() => set, (v: string) => (set = v), 4],
+    [() => ad, (v: string) => (ad = v), 1],
+  ] as [() => string, (v: string) => void, number][]) {
+    while (build().length > SMS_MAX && get().length > floor) setIt(cut(get(), get().length - 1));
+  }
+  return build().slice(0, SMS_MAX);
+};
+
 // Whether the route texts the customer an opener after their lead is saved.
 // Same rules the route always had, pulled out so they can be tested; the
 // "site" variant (lead.primehub.dev/cookiesite) never gets one.
@@ -449,6 +514,9 @@ export interface CreateLeadInput {
   // "site" = lead.primehub.dev/cookiesite: no call, no customer text, its own
   // owner alert (ownerSiteLeadTexts). Uses niche, profile and tag above.
   kind?: "site";
+  // lead.primehub.dev: which campaign / ad set / ad (cleanAttribution). Saved
+  // on the lead and texted to the owner as "Source: ..." after the alert.
+  attribution?: LeadAttribution | null;
 }
 
 export interface CreateLeadResult {
@@ -474,6 +542,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const tag = input.niche ? cleanLeadTag(input.tag) : "";
   const site = input.kind === "site";
   const kind = site ? `${cleanNiche(input.niche) || "website"} site` : "";
+  const attribution = input.attribution ? cleanAttribution(input.attribution) : null;
+  const sourceText = ownerSourceText(attribution);
   const q = sql();
 
   // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
@@ -489,8 +559,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
 
   try {
     await q`
-      INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at, profile_link, kind)
-      VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz, ${profile}, ${kind})`;
+      INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at, profile_link, kind, attribution)
+      VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz, ${profile}, ${kind}, ${attribution ? JSON.stringify(attribution) : null}::jsonb)`;
   } catch (err: any) {
     if (appointment && (err?.code === "23505" || /website_design_leads_appt_uq/.test(String(err?.message)))) throw new SlotTakenError();
     throw err;
@@ -500,7 +570,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // of whatever is there (newest first, like call notes), never replacing the
   // owner's own notes, and not added twice.
   const profileNote = profile ? `Profile: ${profile}` : "";
-  const sourceNote = `Website design lead (primehub.dev${kind ? `, ${kind}` : ""}${tag ? `, ${tag}` : ""})`;
+  const sourceNote = `Website design lead (primehub.dev${kind ? `, ${kind}` : ""}${tag ? `, ${tag}` : ""})${sourceText ? `\n${sourceText}` : ""}`;
   await q`
     INSERT INTO dialer_leads (phone, name, business, status, notes)
     VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\n${sourceNote}` : sourceNote})
@@ -550,6 +620,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
     ownerSid = owner.sid || null;
     // A profile link too long to share the alert's segment follows on its own.
     for (const extra of more) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: extra });
+    // Then which ad it came from, as its own text so the alert stays one segment.
+    if (sourceText) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: sourceText });
   } catch (err) {
     console.error("[website-design-lead] owner ping failed:", err);
   }
