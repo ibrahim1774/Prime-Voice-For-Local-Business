@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, after } from "next/server";
-import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError, cleanProfileLink, cleanLeadTag, sendsCustomerOpener } from "@/lib/websiteDesignLeads";
+import { createWebsiteDesignLead, ensureLeadSchema, sendLeadOpener, leadPageOpenerSms, LEAD_PAGE_OPENER_DELAY_MS, barberOpenerSms, LEAD_BARBER_OPENER_DELAY_MS, ugcOpenerSms, LEAD_UGC_OPENER_DELAY_MS, bookingOpenerSms, nicheBookingOpenerSms, cleanNiche, LEAD_BOOKING_OPENER_DELAY_MS, okTimeZone, SlotTakenError, cleanProfileLink, cleanLeadTag, sendsCustomerOpener, cleanAttribution } from "@/lib/websiteDesignLeads";
 import { sql, twilio, twilioEnv } from "@/lib/dialer/core";
 
 export const maxDuration = 60;
@@ -55,6 +55,9 @@ export async function POST(request: NextRequest) {
       // Niche bookings: which page it came from ("$29 page"), for the owner
       // alert only. Ignored for every other variant.
       tag: niche ? cleanLeadTag(body?.tag) : "",
+      // Which campaign / ad set / ad (lead.primehub.dev). Every variant, no
+      // niche gate: realestate sends it too. Absent from older callers.
+      attribution: cleanAttribution(body?.attribution),
     });
     // Booked calls (lead.primehub.dev): no automated text to the customer for
     // now (owner, 2026-12-06). The owner alert still goes out from
@@ -107,7 +110,7 @@ export async function GET(request: NextRequest) {
     smsUrl = `lookup failed: ${err?.message || err}`;
   }
   const leads = (await sql()`
-    SELECT id, phone, name, business, can_pay, page, gbp, created_at, last_inbound_at, last_owner_reply_at
+    SELECT id, phone, name, business, can_pay, page, gbp, attribution, created_at, last_inbound_at, last_owner_reply_at
     FROM website_design_leads ORDER BY created_at DESC LIMIT 20`) as any[];
   // Last few texts on each lead's thread (proves the delayed opener went out).
   const messages = (await sql()`
