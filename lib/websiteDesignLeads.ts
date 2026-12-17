@@ -432,7 +432,18 @@ export const cleanAttribution = (v: unknown): LeadAttribution | null => {
 // Too long: the campaign shrinks first, then the ad set, the ad name last.
 // A Meta click with no tags reads "Source: Meta ad (no tag)"; nothing at all
 // reads "Source: direct". null = the page sent no attribution (send nothing).
-export const ownerSourceText = (attr: LeadAttribution | null | undefined): string | null => {
+export const ownerSourceText = (attr: LeadAttribution | null | undefined, page?: string | null): string | null => {
+  // "Page: lead.primehub.dev/cookie/call" on top, then the Source line; the
+  // page is cut only when the Source line, already shrunk, still leaves no room.
+  const pg = asciiSms(String(page || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/[?#].*$/, "").replace(/\/+$/, ""));
+  if (!pg) return sourceOnly(attr, SMS_MAX);
+  const head = `Page: ${pg}`;
+  const src = sourceOnly(attr, Math.max(SMS_MAX - head.length - 1, 30));
+  if (!src) return head.slice(0, SMS_MAX);
+  const room = SMS_MAX - 1 - src.length;
+  return `${head.length <= room ? head : head.slice(0, Math.max(7, room - 1)) + "~"}\n${src}`.slice(0, SMS_MAX);
+};
+const sourceOnly = (attr: LeadAttribution | null | undefined, max: number): string | null => {
   if (!attr) return null;
   const a = cleanAttribution(attr) || {};
   const pick = (...ks: (keyof LeadAttribution)[]) => asciiSms(ks.map((k) => a[k] || "").find(Boolean) || "");
@@ -441,7 +452,7 @@ export const ownerSourceText = (attr: LeadAttribution | null | undefined): strin
   let ad = pick("utm_content", "ad", "adid");
   if (!camp && !set && !ad) {
     const src = pick("utm_source");
-    if (src) return asciiSms(`Source: ${src}${a.utm_medium ? ` ${a.utm_medium}` : ""} (no campaign tag)`).slice(0, SMS_MAX);
+    if (src) return asciiSms(`Source: ${src}${a.utm_medium ? ` ${a.utm_medium}` : ""} (no campaign tag)`).slice(0, max);
     return a.fbclick ? "Source: Meta ad (no tag)" : "Source: direct";
   }
   const build = () => `Source: ${[camp, set, ad].filter(Boolean).join(" / ")}`;
@@ -454,9 +465,9 @@ export const ownerSourceText = (attr: LeadAttribution | null | undefined): strin
     [() => set, (v: string) => (set = v), 4],
     [() => ad, (v: string) => (ad = v), 1],
   ] as [() => string, (v: string) => void, number][]) {
-    while (build().length > SMS_MAX && get().length > floor) setIt(cut(get(), get().length - 1));
+    while (build().length > max && get().length > floor) setIt(cut(get(), get().length - 1));
   }
-  return build().slice(0, SMS_MAX);
+  return build().slice(0, max);
 };
 
 // Whether the route texts the customer an opener after their lead is saved.
@@ -543,7 +554,7 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const site = input.kind === "site";
   const kind = site ? `${cleanNiche(input.niche) || "website"} site` : "";
   const attribution = input.attribution ? cleanAttribution(input.attribution) : null;
-  const sourceText = ownerSourceText(attribution);
+  const sourceText = ownerSourceText(attribution, page);
   const q = sql();
 
   // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
