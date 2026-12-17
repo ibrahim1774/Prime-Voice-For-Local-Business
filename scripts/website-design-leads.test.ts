@@ -208,6 +208,26 @@ const fancy = ownerSourceText({ cmp: "Cookie \u{1F36A} \u2018popup\u2019", ad: "
 assert.ok(/^[\x20-\x7E]+$/.test(fancy), fancy);
 assert.equal(fancy, "Source: Cookie 'popup' / Jane's ad - v2");
 
+// Page line: host + path on top, then the Source line, one 160 char segment.
+const pageCall = ownerSourceText(live, "https://lead.primehub.dev/cookie/call?utm_source=x#top")!;
+assert.equal(pageCall, "Page: lead.primehub.dev/cookie/call\nSource: cookie_popup / prettybaked_hosting3");
+assert.equal(ownerSourceText({}, "https://lead.primehub.dev/cookie/text/"), "Page: lead.primehub.dev/cookie/text\nSource: direct");
+// No attribution but a page: the Page line alone.
+assert.equal(ownerSourceText(null, "https://lead.primehub.dev/cookie/call"), "Page: lead.primehub.dev/cookie/call");
+assert.equal(ownerSourceText(null, ""), null);
+assert.equal(ownerSourceText(live, ""), ownerSourceText(live));
+// Source shrinks first so the page stays whole.
+const pageLong = ownerSourceText({ cmp: "C".repeat(120), as: "S".repeat(120), ad: adName }, "https://lead.primehub.dev/cookie/call")!;
+assert.ok(pageLong.length <= SMS_MAX, pageLong);
+assert.ok(pageLong.startsWith("Page: lead.primehub.dev/cookie/call\nSource: "), pageLong);
+assert.ok(pageLong.endsWith(adName), pageLong);
+// Page is truncated only as a last resort, still one segment and plain ASCII.
+const pageHuge = ownerSourceText({ cmp: "C".repeat(120), as: "S".repeat(120), ad: adName }, "https://lead.primehub.dev/" + "p".repeat(180))!;
+assert.ok(pageHuge.length <= SMS_MAX, String(pageHuge.length));
+assert.ok(/^[\x20-\x7E\n]+$/.test(pageHuge), pageHuge);
+assert.ok(pageHuge.includes("\nSource: "), pageHuge);
+console.log("\nExample page + source:\n" + pageCall + "\n");
+
 console.log("website-design-leads tests passed");
 console.log("\nExample owner texts:\n");
 console.log(paid[0] + "\n");
