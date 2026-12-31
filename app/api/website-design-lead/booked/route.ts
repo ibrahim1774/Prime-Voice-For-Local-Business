@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { bookedSlots } from "@/lib/websiteDesignLeads";
+import { bookedSlots, logSafeError } from "@/lib/websiteDesignLeads";
 
 // Taken call slots for lead.primehub.dev/realestate. Same shared secret as the
 // lead route; returns ISO times only, never who booked them.
@@ -9,5 +9,11 @@ export async function GET(request: NextRequest) {
   if (!secret || given.length !== secret.length || given !== secret) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
-  return NextResponse.json({ booked: await bookedSlots() });
+  try {
+    return NextResponse.json({ booked: await bookedSlots() });
+  } catch (err) {
+    // Database down: show every time as open. A booking still reaches the owner.
+    console.error("[website-design-lead] booked lookup failed:", logSafeError(err));
+    return NextResponse.json({ booked: [] });
+  }
 }

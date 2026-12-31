@@ -1,5 +1,5 @@
 import { ensureSchema, normalizePhone, sql, twilio, twilioEnv } from "./dialer/core";
-import { OWNER_ALERT_NUMBER } from "./setupCalls";
+import { OWNER_ALERT_NUMBER, sendEmail } from "./setupCalls";
 
 // primehub.dev/website-design-lead → Montivaro SMS bridge.
 //
@@ -484,11 +484,15 @@ export class SlotTakenError extends Error {
 
 /** Future booked slots, times only (the public page reads this through PrimeHub). */
 export async function bookedSlots(): Promise<string[]> {
-  await ensureLeadSchema();
-  const rows = (await sql()`
-    SELECT appointment_at FROM website_design_leads
-    WHERE appointment_at IS NOT NULL AND appointment_at > now()
-    ORDER BY appointment_at LIMIT 500`) as any[];
+  const read = async () => {
+    await ensureLeadSchema();
+    return (await sql()`
+      SELECT appointment_at FROM website_design_leads
+      WHERE appointment_at IS NOT NULL AND appointment_at > now()
+      ORDER BY appointment_at LIMIT 500`) as any[];
+  };
+  // Shorter than the 6 s PrimeHub waits for this list.
+  const rows = await withTimeout(read(), 5_000, "database");
   return rows.map((r) => new Date(r.appointment_at).toISOString());
 }
 
@@ -536,10 +540,101 @@ export interface CreateLeadResult {
   duplicate: boolean;
   leadSms: string | null;
   ownerSms: string | null;
+  // Only present, and false, when the database was down and nothing was saved.
+  saved?: false;
 }
 
+// ── database down ───────────────────────────────────────────────────────────
+// A lead must reach the owner even when the database cannot take it (Neon
+// answered HTTP 402 "exceeded the quota" to every query). The database part
+// gets DB_TIMEOUT_MS; after that, or on any error other than a taken slot, the
+// owner gets the usual texts plus one email with everything on it.
+const DB_TIMEOUT_MS = 8_000;
+// Fallback only: a text or email still unanswered after this counts as failed,
+// so one hanging service cannot hold back the answer the other one earned.
+const ALERT_TIMEOUT_MS = 10_000;
+
+function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+// For server logs: what went wrong, with anything that could be a phone number
+// or an email address blanked. Never the input.
+export const logSafeError = (err: unknown): string => {
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e?.code === "string" && e.code ? `${e.code} ` : "";
+  return (code + String(e?.message ?? err))
+    .replace(/\S+@\S+/g, "[email]")
+    .replace(/\+?\d[\d\s().-]{5,}\d/g, "[number]")
+    .slice(0, 160);
+};
+
+// Who gets the fallback email. No address in code on purpose.
+const ownerEmail = () => process.env.OWNER_ALERT_EMAIL?.trim() || process.env.SETUP_CALL_OWNER_EMAIL?.trim() || "";
+
+// Everything we were given about a lead, for the email that stands in for the
+// database row.
+export const unsavedLeadEmail = (lead: {
+  name: string;
+  business: string;
+  phone: string;
+  canPay: boolean;
+  appointment: string | null;
+  niche: string;
+  tag: string;
+  kind: string;
+  profile: string;
+  bookingLink: string;
+  applicant?: CreateLeadInput["applicant"];
+  gbp?: LeadGbp | null;
+  page: string;
+  attribution: LeadAttribution | null;
+}): { subject: string; text: string } => {
+  const what = lead.appointment ? "booked call" : "lead";
+  const gbp = lead.gbp || {};
+  const rows: [string, unknown][] = [
+    ["Name", lead.name],
+    ["Business", lead.business],
+    ["Phone", lead.phone],
+    ["Call time (Eastern)", lead.appointment ? fmtSlot(lead.appointment, OWNER_TZ) : ""],
+    ["Niche", lead.niche],
+    ["Tag", lead.tag],
+    ["Type", lead.kind],
+    ["Profile link", lead.profile],
+    ["Booking link", lead.bookingLink],
+    ["Applicant social", lead.applicant?.social],
+    ["Applicant experience", lead.applicant?.experience],
+    ["Google profile name", gbp.name],
+    ["Google profile link", gbp.mapsUrl],
+    ["Google profile address", gbp.address],
+    ["Google profile website", gbp.website],
+    ["Google profile phone", gbp.phone],
+    ["Google profile rating", gbp.rating],
+    ["Google profile reviews", gbp.reviews],
+    ["Can pay", lead.canPay ? "yes" : "no"],
+    ["Page", lead.page],
+    ...Object.entries(lead.attribution || {}).map(([k, v]): [string, unknown] => [`Ad ${k}`, v]),
+  ];
+  return {
+    subject: `Not saved: new ${what} from ${lead.name || lead.business}`,
+    text: [
+      `The inbox was down, so this ${what} may not be saved anywhere else.`,
+      `Keep this email. It is the only saved copy we know of.`,
+      ``,
+      ...rows.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k}: ${v}`),
+    ].join("\n"),
+  };
+};
+
 export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<CreateLeadResult> {
-  await ensureLeadSchema();
+  // Checked before any database call, so bad input is refused the same way
+  // whether or not the database is up.
   const phone = normalizePhone(input.phone);
   if (!phone) throw new Error("Bad phone number");
   const business = (input.business || "").trim().slice(0, 120);
@@ -555,45 +650,67 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   const kind = site ? `${cleanNiche(input.niche) || "website"} site` : "";
   const attribution = input.attribution ? cleanAttribution(input.attribution) : null;
   const sourceText = ownerSourceText(attribution, page);
-  const q = sql();
 
-  // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
-  // A booking only counts as a repeat of the SAME slot: an agent who books,
-  // then rebooks another time a minute later, must not be told "booked" while
-  // nothing is saved.
-  const recent = (await q`
-    SELECT id FROM website_design_leads
-    WHERE phone = ${phone} AND created_at > now() - interval '10 minutes'
-      AND appointment_at IS NOT DISTINCT FROM ${appointment}::timestamptz
-    LIMIT 1`) as any[];
-  if (recent.length) return { ok: true, phone, duplicate: true, leadSms: null, ownerSms: null };
+  // True once the lead row is in: from then on the lead is saved, whatever
+  // else fails.
+  let saved = false;
+  // Resolves true for a duplicate.
+  const saveLead = async (): Promise<boolean> => {
+    await ensureLeadSchema();
+    const q = sql();
 
-  try {
+    // Same number twice within 10 minutes (double tap, refresh) → don't re-text.
+    // A booking only counts as a repeat of the SAME slot: an agent who books,
+    // then rebooks another time a minute later, must not be told "booked" while
+    // nothing is saved.
+    const recent = (await q`
+      SELECT id FROM website_design_leads
+      WHERE phone = ${phone} AND created_at > now() - interval '10 minutes'
+        AND appointment_at IS NOT DISTINCT FROM ${appointment}::timestamptz
+      LIMIT 1`) as any[];
+    if (recent.length) return true;
+
+    try {
+      await q`
+        INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at, profile_link, kind, attribution)
+        VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz, ${profile}, ${kind}, ${attribution ? JSON.stringify(attribution) : null}::jsonb)`;
+    } catch (err: any) {
+      if (appointment && (err?.code === "23505" || /website_design_leads_appt_uq/.test(String(err?.message)))) throw new SlotTakenError();
+      throw err;
+    }
+    saved = true;
+    // Surface the lead in the dialer (Texts tab shows the business name). The
+    // profile link, when there is one, goes on the lead's notes: added on top
+    // of whatever is there (newest first, like call notes), never replacing the
+    // owner's own notes, and not added twice.
+    const profileNote = profile ? `Profile: ${profile}` : "";
+    const sourceNote = `Website design lead (primehub.dev${kind ? `, ${kind}` : ""}${tag ? `, ${tag}` : ""})${sourceText ? `\n${sourceText}` : ""}`;
     await q`
-      INSERT INTO website_design_leads (phone, name, business, can_pay, source, page, gbp, booking_link, applicant, appointment_at, profile_link, kind, attribution)
-      VALUES (${phone}, ${name}, ${business}, ${input.canPay}, ${LEAD_SOURCE}, ${page}, ${input.gbp ? JSON.stringify(input.gbp) : null}::jsonb, ${bookingLink}, ${input.applicant ? JSON.stringify(input.applicant) : null}::jsonb, ${appointment}::timestamptz, ${profile}, ${kind}, ${attribution ? JSON.stringify(attribution) : null}::jsonb)`;
-  } catch (err: any) {
-    if (appointment && (err?.code === "23505" || /website_design_leads_appt_uq/.test(String(err?.message)))) throw new SlotTakenError();
-    throw err;
-  }
-  // Surface the lead in the dialer (Texts tab shows the business name). The
-  // profile link, when there is one, goes on the lead's notes: added on top
-  // of whatever is there (newest first, like call notes), never replacing the
-  // owner's own notes, and not added twice.
-  const profileNote = profile ? `Profile: ${profile}` : "";
-  const sourceNote = `Website design lead (primehub.dev${kind ? `, ${kind}` : ""}${tag ? `, ${tag}` : ""})${sourceText ? `\n${sourceText}` : ""}`;
-  await q`
-    INSERT INTO dialer_leads (phone, name, business, status, notes)
-    VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\n${sourceNote}` : sourceNote})
-    ON CONFLICT (phone) DO UPDATE SET name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE dialer_leads.name END, business = EXCLUDED.business,
-      notes = CASE
-        WHEN ${profileNote}::text = '' OR position(${profileNote}::text in dialer_leads.notes) > 0 THEN dialer_leads.notes
-        WHEN dialer_leads.notes = '' THEN ${profileNote}::text
-        ELSE ${profileNote}::text || E'\n' || dialer_leads.notes
-      END,
-      updated_at = now()`;
+      INSERT INTO dialer_leads (phone, name, business, status, notes)
+      VALUES (${phone}, ${name}, ${business}, 'new', ${profileNote ? `${profileNote}\n${sourceNote}` : sourceNote})
+      ON CONFLICT (phone) DO UPDATE SET name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE dialer_leads.name END, business = EXCLUDED.business,
+        notes = CASE
+          WHEN ${profileNote}::text = '' OR position(${profileNote}::text in dialer_leads.notes) > 0 THEN dialer_leads.notes
+          WHEN dialer_leads.notes = '' THEN ${profileNote}::text
+          ELSE ${profileNote}::text || E'\n' || dialer_leads.notes
+        END,
+        updated_at = now()`;
+    return false;
+  };
 
-  const { from } = twilioEnv();
+  // On a timeout saveLead keeps running and a slow insert can still land
+  // afterwards. That is harmless: the owner has the lead by text and email
+  // either way, and it then also shows in the inbox.
+  const saving = saveLead();
+  saving.catch(() => {}); // a late failure after the timeout is not unhandled
+  try {
+    if (await withTimeout(saving, DB_TIMEOUT_MS, "database")) return { ok: true, phone, duplicate: true, leadSms: null, ownerSms: null };
+  } catch (err) {
+    if (err instanceof SlotTakenError) throw err;
+    console.error(`[website-design-lead] database failed (${saved ? "lead saved" : "lead NOT saved"}):`, logSafeError(err));
+  }
+  // Fixed here: a slow insert landing during the sends must not change course.
+  const stored = saved;
 
   // Owner alert goes out right away, on BOTH paths.
   //
@@ -610,38 +727,79 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // "you don't qualify" screen they were just shown. The owner alert already
   // renders "hosting yes" / "hosting no", so the two read differently on a
   // lock screen without any new wording.
-  let ownerSid: string | null = null;
-  try {
-    const [first, ...more] = site
-      ? ownerSiteLeadTexts({ niche: input.niche || "", name, phone, profile, tag })
-      : appointment
-      ? ownerBookingAlertTexts({ niche: input.niche, name, business, phone, appointmentIso: appointment, profile, tag })
-      : [];
-    const owner = await twilio("/Messages.json", {
-      To: OWNER_ALERT_NUMBER,
-      From: from,
-      Body: first
-        ? first
-        : input.applicant
-        ? ownerUgcLeadSms(name || business, phone, input.applicant.social || "", input.canPay)
-        : bookingLink
-        ? ownerBarberLeadSms(phone, bookingLink)
-        : ownerNewLeadSms(name, business, phone, input.canPay, page, input.gbp),
-    });
-    ownerSid = owner.sid || null;
-    // A profile link too long to share the alert's segment follows on its own.
-    for (const extra of more) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: extra });
-    // Then which ad it came from, as its own text so the alert stays one segment.
-    if (sourceText) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: sourceText });
-  } catch (err) {
-    console.error("[website-design-lead] owner ping failed:", err);
+  const sendOwnerTexts = async () => {
+    let ownerSid: string | null = null;
+    let alerted = false; // the alert itself went out
+    try {
+      const { from } = twilioEnv();
+      const [first, ...more] = site
+        ? ownerSiteLeadTexts({ niche: input.niche || "", name, phone, profile, tag })
+        : appointment
+        ? ownerBookingAlertTexts({ niche: input.niche, name, business, phone, appointmentIso: appointment, profile, tag })
+        : [];
+      const owner = await twilio("/Messages.json", {
+        To: OWNER_ALERT_NUMBER,
+        From: from,
+        Body: first
+          ? first
+          : input.applicant
+          ? ownerUgcLeadSms(name || business, phone, input.applicant.social || "", input.canPay)
+          : bookingLink
+          ? ownerBarberLeadSms(phone, bookingLink)
+          : ownerNewLeadSms(name, business, phone, input.canPay, page, input.gbp),
+      });
+      ownerSid = owner.sid || null;
+      alerted = true;
+      // A profile link too long to share the alert's segment follows on its own.
+      for (const extra of more) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: extra });
+      // Then which ad it came from, as its own text so the alert stays one segment.
+      if (sourceText) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: sourceText });
+    } catch (err) {
+      console.error("[website-design-lead] owner ping failed:", logSafeError(err));
+    }
+    return { ownerSid, alerted };
+  };
+
+  // Healthy database: a missing Twilio setup still fails the request, as before.
+  if (stored) twilioEnv();
+
+  let ownerSid: string | null;
+  if (stored) {
+    ({ ownerSid } = await sendOwnerTexts());
+  } else {
+    // Nothing saved: text and email, each on its own. If neither gets through
+    // the visitor must see an error, not a false confirmation.
+    const [text, email] = await Promise.allSettled([
+      withTimeout(sendOwnerTexts(), ALERT_TIMEOUT_MS, "owner text"),
+      withTimeout(
+        (async () => {
+          const mail = unsavedLeadEmail({
+            name, business, phone, appointment, tag, kind, profile, bookingLink, page, attribution,
+            canPay: input.canPay, niche: input.niche || "", applicant: input.applicant, gbp: input.gbp,
+          });
+          return sendEmail({ to: ownerEmail(), ...mail });
+        })(),
+        ALERT_TIMEOUT_MS,
+        "owner email",
+      ),
+    ]);
+    const texted = text.status === "fulfilled" && text.value.alerted;
+    const emailed = email.status === "fulfilled" && email.value === "sent";
+    if (!emailed) {
+      console.error(
+        "[website-design-lead] unsaved lead email not sent:",
+        email.status === "rejected" ? logSafeError(email.reason) : "RESEND_API_KEY or OWNER_ALERT_EMAIL missing",
+      );
+    }
+    if (!texted && !emailed) throw new Error("Could not save your request. Please try again.");
+    ownerSid = text.status === "fulfilled" ? text.value.ownerSid : null;
   }
 
   // The lead's opener is sent by sendLeadOpener() after LEAD_OPENER_DELAY_MS
   // — a pause so it reads like a person getting to it, not an autoresponder.
   // The route schedules it with next/server after() so the form gets its
   // response immediately.
-  return { ok: true, phone, duplicate: false, leadSms: input.canPay && !site ? "scheduled" : null, ownerSms: ownerSid };
+  return { ok: true, phone, duplicate: false, leadSms: input.canPay && !site ? "scheduled" : null, ownerSms: ownerSid, ...(stored ? {} : { saved: false as const }) };
 }
 
 // 30s (owner, 2026-09-18; was 7s). The route's maxDuration is 60s and the
@@ -655,13 +813,19 @@ export async function sendLeadOpener(phone: string, name: string, business: stri
   const { from } = twilioEnv();
   const opener = openerText || leadOpenerSms(name, business);
   const lead = await twilio("/Messages.json", { To: phone, From: from, Body: opener });
-  const q = sql();
-  await q`
-    INSERT INTO dialer_messages (phone, direction, body, sid, read)
-    VALUES (${phone}, 'out', ${opener}, ${lead.sid || null}, true)`;
-  await q`
-    UPDATE dialer_leads SET status = 'sms_sent', updated_at = now()
-    WHERE phone = ${phone} AND status = 'new'`;
+  // The text is out. A database failure from here on only loses the thread
+  // record, and must not read as a failed text.
+  try {
+    const q = sql();
+    await q`
+      INSERT INTO dialer_messages (phone, direction, body, sid, read)
+      VALUES (${phone}, 'out', ${opener}, ${lead.sid || null}, true)`;
+    await q`
+      UPDATE dialer_leads SET status = 'sms_sent', updated_at = now()
+      WHERE phone = ${phone} AND status = 'new'`;
+  } catch (err) {
+    console.error("[website-design-lead] opener sent but not recorded:", logSafeError(err));
+  }
   return lead.sid || null;
 }
 

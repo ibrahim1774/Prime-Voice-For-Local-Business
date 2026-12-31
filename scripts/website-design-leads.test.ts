@@ -1,5 +1,6 @@
 // Pure-logic checks for the booked-call owner alert in lib/websiteDesignLeads
-// (no network, no DB, nothing is texted).
+// (no network, no DB, nothing is texted or emailed: the database-down checks
+// at the bottom stub fetch, which Neon, Twilio and Resend all go through).
 // Run: npx -y tsx scripts/website-design-leads.test.ts
 import assert from "node:assert/strict";
 import {
@@ -13,7 +14,16 @@ import {
   sendsCustomerOpener,
   cleanAttribution,
   ownerSourceText,
+  createWebsiteDesignLead,
+  sendLeadOpener,
+  bookedSlots,
+  SlotTakenError,
 } from "../lib/websiteDesignLeads";
+import { OWNER_ALERT_NUMBER } from "../lib/setupCalls";
+import { NextRequest } from "next/server";
+import { POST as leadRoute } from "../app/api/website-design-lead/route";
+import { POST as siteRoute } from "../app/api/website-design-lead/site/route";
+import { GET as bookedRoute } from "../app/api/website-design-lead/booked/route";
 
 // Sat Dec 12 2026, 3:00pm Eastern.
 const slot = "2026-12-12T20:00:00.000Z";
@@ -239,3 +249,257 @@ console.log(split2.join("\n  then: ") + "\n");
 console.log(hugeSite.join("\n  then: ") + "\n");
 console.log(ownerSourceText(live) + "\n");
 console.log(longSrc);
+
+// ── database down ──
+type Mode = "ok" | "402" | "hang" | "slotTaken" | "upsertFails" | "duplicate" | "openerWritesFail";
+const net = {
+  db: "402" as Mode,
+  twilio: true,
+  email: true,
+  queries: [] as string[],
+  texts: [] as { To: string; From: string; Body: string }[],
+  emails: [] as { from: string; to: string[]; subject: string; text: string }[],
+  logs: [] as string[],
+};
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const quota = () => new Response("Your project has exceeded the quota.", { status: 402 });
+const rows = (r: string[][] = []) =>
+  json({ command: "SELECT", rowCount: r.length, rowAsArray: true, fields: r.length ? [{ name: "id", dataTypeID: 23 }] : [], rows: r });
+
+globalThis.fetch = (async (input: any, init?: any) => {
+  const url = String(input);
+  if (url.includes("api.twilio.com")) {
+    if (!net.twilio) return json({ message: `The 'To' number ${OWNER_ALERT_NUMBER} is not valid` }, 400);
+    const p = new URLSearchParams(String(init.body));
+    net.texts.push({ To: p.get("To")!, From: p.get("From")!, Body: p.get("Body")! });
+    return json({ sid: `SM${net.texts.length}` }, 201);
+  }
+  if (url.includes("api.resend.com")) {
+    if (!net.email) return json({ message: "nope" }, 500);
+    net.emails.push(JSON.parse(init.body));
+    return json({ id: "e1" });
+  }
+  assert.ok(url.includes("neon.test"), `unexpected fetch: ${url}`);
+  const query: string = JSON.parse(init.body).query;
+  net.queries.push(query);
+  if (net.db === "402") return quota();
+  if (net.db === "hang") return new Promise<Response>(() => {});
+  if (net.db === "slotTaken" && query.includes("INSERT INTO website_design_leads"))
+    return json({ message: 'duplicate key value violates unique constraint "website_design_leads_appt_uq"', code: "23505" }, 400);
+  if (net.db === "upsertFails" && query.includes("INSERT INTO dialer_leads")) return quota();
+  if (net.db === "openerWritesFail" && /dialer_messages \(phone|status = 'sms_sent'/.test(query)) return quota();
+  if (net.db === "duplicate" && query.includes("SELECT id FROM website_design_leads")) return rows([["1"]]);
+  return rows();
+}) as typeof fetch;
+
+Object.assign(process.env, {
+  DATABASE_URL: "postgresql://u:p@db.neon.test/app",
+  TWILIO_ACCOUNT_SID: "ACtest",
+  TWILIO_AUTH_TOKEN: "test",
+  TWILIO_FROM_NUMBER: "+15555550100",
+  RESEND_API_KEY: "re_test",
+  OWNER_ALERT_EMAIL: "owner@example.test",
+  PRIMEHUB_LEAD_SECRET: "s",
+});
+delete process.env.STORAGE_URL;
+delete process.env.STORAGE_POSTGRES_URL;
+delete process.env.SETUP_CALL_OWNER_EMAIL;
+delete process.env.SETUP_CALL_FROM_EMAIL;
+
+const realError = console.error;
+console.error = (...a: unknown[]) => void net.logs.push(a.map(String).join(" "));
+
+const reset = (db: Mode, o: { twilio?: boolean; email?: boolean } = {}) => {
+  net.db = db;
+  net.twilio = o.twilio ?? true;
+  net.email = o.email ?? true;
+  net.queries = [];
+  net.texts = [];
+  net.emails = [];
+  net.logs = [];
+};
+const profileLink = "https://instagram.com/testperson";
+const booking = {
+  business: "Test Person",
+  name: "Test Person",
+  phone: "5555550123",
+  canPay: true,
+  page: "https://lead.primehub.dev/cookie/call",
+  appointment: slot,
+  niche: "cookie",
+  profile: profileLink,
+  tag: "call page",
+  attribution: { utm_campaign: "cookie_popup", utm_content: "video1" },
+};
+const expectedTexts = [
+  ...ownerBookingAlertTexts({ niche: "cookie", name: "Test Person", business: "Test Person", phone, appointmentIso: slot, profile: profileLink, tag: "call page" }),
+  ownerSourceText(booking.attribution, booking.page)!,
+];
+const bodies = () => net.texts.map((t) => t.Body);
+const request = (path: string, body?: unknown) =>
+  new NextRequest(`https://x.test/api/website-design-lead${path}`, {
+    method: body ? "POST" : "GET",
+    headers: { "x-primehub-secret": "s", "Content-Type": "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+const noPrivateLogs = () => {
+  for (const l of net.logs) {
+    assert.ok(!/Test Person|5555550123/.test(l) && !l.includes(OWNER_ALERT_NUMBER), l);
+  }
+};
+
+async function databaseDownTests() {
+  // 402 on every query: same texts, one email with everything, ok, saved:false.
+  reset("402");
+  let r = await createWebsiteDesignLead(booking);
+  assert.deepEqual(r, { ok: true, phone, duplicate: false, leadSms: "scheduled", ownerSms: "SM1", saved: false });
+  assert.deepEqual(bodies(), expectedTexts);
+  assert.ok(net.texts.every((t) => t.To === OWNER_ALERT_NUMBER));
+  assert.equal(net.emails.length, 1);
+  const mail = net.emails[0];
+  assert.deepEqual(mail.to, ["owner@example.test"]);
+  assert.equal(mail.from, "Montivaro <calls@montivaro.com>");
+  for (const part of [phone, "Name: Test Person", "Call time (Eastern): Sat Dec 12 at 3:00pm EST", profileLink, "Niche: cookie", "Tag: call page", booking.page, "Ad utm_campaign: cookie_popup", "only saved copy"])
+    assert.ok(mail.text.includes(part), part);
+  assert.equal(net.logs.filter((l) => l.includes("database failed (lead NOT saved)")).length, 1);
+  noPrivateLogs();
+  const sample = { texts: bodies(), mail };
+
+  // Every other field we can be given is on the email.
+  reset("402");
+  await createWebsiteDesignLead({
+    business: "Test Shop", name: "Test Person", phone: "5555550123", canPay: false, page: "/ugc",
+    bookingLink: "https://booksy.com/x", applicant: { social: "@tester", experience: "two years" },
+    gbp: { name: "Test Shop LLC", mapsUrl: "https://maps.google.com/?cid=1" },
+  });
+  for (const part of ["Business: Test Shop", "Booking link: https://booksy.com/x", "Applicant social: @tester", "Applicant experience: two years", "Google profile name: Test Shop LLC", "Google profile link: https://maps.google.com/?cid=1", "Can pay: no", "Page: /ugc"])
+    assert.ok(net.emails[0].text.includes(part), part);
+  // The words we wrote have no dashes.
+  reset("402");
+  await createWebsiteDesignLead({ business: "Shop", name: "A", phone: "5555550123", canPay: true });
+  assert.ok(!/[-\u2013\u2014]/.test(net.emails[0].subject + net.emails[0].text), net.emails[0].text);
+
+  // Bad input is refused before any database call, down or not.
+  reset("402");
+  await assert.rejects(createWebsiteDesignLead({ ...booking, phone: "123" }), /Bad phone number/);
+  await assert.rejects(createWebsiteDesignLead({ ...booking, business: " " }), /Missing business name/);
+  assert.equal(net.queries.length + net.texts.length + net.emails.length, 0);
+  let res: Response = await leadRoute(request("", { ...booking, variant: "booking", phone: "123" }));
+  assert.equal(res.status, 400);
+
+  // Text fails, email works: still ok.
+  reset("402", { twilio: false });
+  r = await createWebsiteDesignLead(booking);
+  assert.equal(r.saved, false);
+  assert.equal(r.ownerSms, null);
+  assert.equal(net.emails.length, 1);
+  noPrivateLogs();
+
+  // Email fails, text works: still ok.
+  reset("402", { email: false });
+  r = await createWebsiteDesignLead(booking);
+  assert.equal(r.ownerSms, "SM1");
+  assert.deepEqual(bodies(), expectedTexts);
+
+  // Both fail: error, and the route does not say success.
+  reset("402", { twilio: false, email: false });
+  await assert.rejects(createWebsiteDesignLead(booking), /Could not save your request/);
+  res = await leadRoute(request("", { ...booking, variant: "booking" }));
+  assert.equal(res.status, 502);
+
+  // No owner address set: the email counts as not sent.
+  delete process.env.OWNER_ALERT_EMAIL;
+  reset("402");
+  assert.equal((await createWebsiteDesignLead(booking)).ownerSms, "SM1");
+  assert.equal(net.emails.length, 0);
+  reset("402", { twilio: false });
+  await assert.rejects(createWebsiteDesignLead(booking), /Could not save/);
+  process.env.SETUP_CALL_OWNER_EMAIL = "other@example.test";
+  reset("402");
+  await createWebsiteDesignLead(booking);
+  assert.deepEqual(net.emails[0].to, ["other@example.test"]);
+  delete process.env.SETUP_CALL_OWNER_EMAIL;
+  process.env.OWNER_ALERT_EMAIL = "owner@example.test";
+
+  // Routes with the database down.
+  reset("402");
+  res = await leadRoute(request("", { ...booking, variant: "booking", tz: "America/New_York" }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).ok, true);
+  assert.ok(net.texts.every((t) => t.To === OWNER_ALERT_NUMBER), "no customer text for bookings");
+
+  reset("402");
+  res = await siteRoute(request("/site", { agreed: true, name: "Test Person", phone: "5555550123", profile: profileLink, niche: "cookie", tag: "$29", page: "https://lead.primehub.dev/cookie/text" }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).saved, false);
+  assert.equal(net.texts[0].Body, ownerSiteLeadTexts({ niche: "cookie", name: "Test Person", phone, profile: profileLink, tag: "$29" })[0]);
+  assert.ok(net.texts.every((t) => t.To === OWNER_ALERT_NUMBER));
+  assert.equal(net.emails.length, 1);
+  assert.ok(net.emails[0].text.includes("Type: cookie site"));
+
+  reset("402");
+  res = await bookedRoute(request("/booked"));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { booked: [] });
+  assert.equal(net.logs.length, 1);
+
+  // The customer opener still goes, and a database failure after it is not a failed text.
+  reset("402");
+  assert.equal(await sendLeadOpener(phone, "Test Person", "Shop", 0), "SM1");
+  assert.equal(net.texts[0].To, phone);
+  assert.ok(net.logs[0].includes("opener sent but not recorded"));
+  noPrivateLogs();
+  // A text that itself fails is still reported.
+  reset("ok", { twilio: false });
+  await assert.rejects(sendLeadOpener(phone, "Test Person", "Shop", 0), /Twilio/);
+
+  // Healthy database: same texts, no email, same result shape.
+  reset("ok");
+  r = await createWebsiteDesignLead(booking);
+  assert.deepEqual(r, { ok: true, phone, duplicate: false, leadSms: "scheduled", ownerSms: "SM1" });
+  assert.deepEqual(bodies(), expectedTexts);
+  assert.equal(net.emails.length, 0);
+  assert.equal(net.logs.length, 0);
+  reset("openerWritesFail");
+  assert.equal(await sendLeadOpener(phone, "Test Person", "Shop", 0), "SM1");
+  assert.deepEqual(await bookedSlots(), []);
+
+  // Healthy: duplicate still skipped, taken slot still 409.
+  reset("duplicate");
+  assert.deepEqual(await createWebsiteDesignLead(booking), { ok: true, phone, duplicate: true, leadSms: null, ownerSms: null });
+  assert.equal(net.texts.length + net.emails.length, 0);
+  reset("slotTaken");
+  await assert.rejects(createWebsiteDesignLead(booking), SlotTakenError);
+  res = await leadRoute(request("", { ...booking, variant: "booking" }));
+  assert.equal(res.status, 409);
+  assert.equal(net.texts.length + net.emails.length, 0);
+
+  // Lead row saved, only the dialer upsert fails: normal alert, no email.
+  reset("upsertFails");
+  r = await createWebsiteDesignLead(booking);
+  assert.equal(r.saved, undefined);
+  assert.deepEqual(bodies(), expectedTexts);
+  assert.equal(net.emails.length, 0);
+  assert.ok(net.logs[0].includes("database failed (lead saved)"));
+
+  // Hanging database: given up after about 8 seconds.
+  reset("hang");
+  const started = Date.now();
+  r = await createWebsiteDesignLead(booking);
+  const took = Date.now() - started;
+  assert.ok(took >= 7_900 && took < 9_500, String(took));
+  assert.equal(r.saved, false);
+  assert.deepEqual(bodies(), expectedTexts);
+  assert.equal(net.emails.length, 1);
+
+  console.error = realError;
+  console.log("\ndatabase down tests passed");
+  console.log("\nSample texts with the database down:\n\n" + sample.texts.join("\n\n"));
+  console.log(`\nSample email:\n\nSubject: ${sample.mail.subject}\n\n${sample.mail.text}`);
+}
+
+databaseDownTests().catch((err) => {
+  console.error = realError;
+  console.error(err);
+  process.exit(1);
+});
