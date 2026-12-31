@@ -79,7 +79,7 @@ export async function POST(request: NextRequest) {
             : variant === "lead"
             ? await sendLeadOpener(result.phone, name, business, LEAD_PAGE_OPENER_DELAY_MS, leadPageOpenerSms(business))
             : await sendLeadOpener(result.phone, name, business);
-          console.log("[website-design-lead] opener sent", { phone: result.phone, sid });
+          console.log("[website-design-lead] opener sent", { sid });
         } catch (err) {
           console.error("[website-design-lead] opener failed:", err);
         }
