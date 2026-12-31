@@ -550,9 +550,13 @@ export interface CreateLeadResult {
 // gets DB_TIMEOUT_MS; after that, or on any error other than a taken slot, the
 // owner gets the usual texts plus one email with everything on it.
 const DB_TIMEOUT_MS = 8_000;
-// Fallback only: a text or email still unanswered after this counts as failed,
-// so one hanging service cannot hold back the answer the other one earned.
+// An owner text or email still unanswered after this counts as failed, so one
+// hanging service cannot hold back the visitor's answer.
 const ALERT_TIMEOUT_MS = 10_000;
+// PrimeHub waits 20 s for the whole request. When the lead is saved, the email
+// only follows a failed text, so EMAIL_RESERVE_MS is kept back for it.
+const TOTAL_BUDGET_MS = 19_000;
+const EMAIL_RESERVE_MS = 4_000;
 
 function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -579,8 +583,9 @@ export const logSafeError = (err: unknown): string => {
 const ownerEmail = () => process.env.OWNER_ALERT_EMAIL?.trim() || process.env.SETUP_CALL_OWNER_EMAIL?.trim() || "";
 
 // Everything we were given about a lead, for the email that stands in for the
-// database row.
-export const unsavedLeadEmail = (lead: {
+// database row, or (saved: true) for an owner text that did not go out.
+export const ownerLeadEmail = (lead: {
+  saved: boolean;
   name: string;
   business: string;
   phone: string;
@@ -622,10 +627,11 @@ export const unsavedLeadEmail = (lead: {
     ...Object.entries(lead.attribution || {}).map(([k, v]): [string, unknown] => [`Ad ${k}`, v]),
   ];
   return {
-    subject: `Not saved: new ${what} from ${lead.name || lead.business}`,
+    subject: `${lead.saved ? "Text did not go through" : "Not saved"}: new ${what} from ${lead.name || lead.business}`,
     text: [
-      `The inbox was down, so this ${what} may not be saved anywhere else.`,
-      `Keep this email. It is the only saved copy we know of.`,
+      ...(lead.saved
+        ? [`The text alert for this ${what} did not go through.`, `The lead is saved in the inbox.`]
+        : [`The inbox was down, so this ${what} may not be saved anywhere else.`, `Keep this email. It is the only saved copy we know of.`]),
       ``,
       ...rows.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k}: ${v}`),
     ].join("\n"),
@@ -633,6 +639,7 @@ export const unsavedLeadEmail = (lead: {
 };
 
 export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<CreateLeadResult> {
+  const started = Date.now();
   // Checked before any database call, so bad input is refused the same way
   // whether or not the database is up.
   const phone = normalizePhone(input.phone);
@@ -727,9 +734,10 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
   // "you don't qualify" screen they were just shown. The owner alert already
   // renders "hosting yes" / "hosting no", so the two read differently on a
   // lock screen without any new wording.
+  // Filled in as soon as the alert itself is out, so it still counts when a
+  // follow-up text hangs past the time limit.
+  const sent: { alerted: boolean; ownerSid: string | null } = { alerted: false, ownerSid: null };
   const sendOwnerTexts = async () => {
-    let ownerSid: string | null = null;
-    let alerted = false; // the alert itself went out
     try {
       const { from } = twilioEnv();
       const [first, ...more] = site
@@ -748,8 +756,8 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
           ? ownerBarberLeadSms(phone, bookingLink)
           : ownerNewLeadSms(name, business, phone, input.canPay, page, input.gbp),
       });
-      ownerSid = owner.sid || null;
-      alerted = true;
+      sent.ownerSid = owner.sid || null;
+      sent.alerted = true;
       // A profile link too long to share the alert's segment follows on its own.
       for (const extra of more) await twilio("/Messages.json", { To: OWNER_ALERT_NUMBER, From: from, Body: extra });
       // Then which ad it came from, as its own text so the alert stays one segment.
@@ -757,49 +765,44 @@ export async function createWebsiteDesignLead(input: CreateLeadInput): Promise<C
     } catch (err) {
       console.error("[website-design-lead] owner ping failed:", logSafeError(err));
     }
-    return { ownerSid, alerted };
+  };
+  const textOwner = (ms: number) =>
+    withTimeout(sendOwnerTexts(), ms, "owner text").catch((err) => {
+      console.error("[website-design-lead] owner ping failed:", logSafeError(err));
+    });
+  // Never throws: true only when the email was accepted.
+  const emailOwner = async (ms: number): Promise<boolean> => {
+    let problem = "RESEND_API_KEY or OWNER_ALERT_EMAIL missing";
+    try {
+      const mail = ownerLeadEmail({
+        saved: stored, name, business, phone, appointment, tag, kind, profile, bookingLink, page, attribution,
+        canPay: input.canPay, niche: input.niche || "", applicant: input.applicant, gbp: input.gbp,
+      });
+      if ((await withTimeout(sendEmail({ to: ownerEmail(), ...mail }), ms, "owner email")) === "sent") return true;
+    } catch (err) {
+      problem = logSafeError(err);
+    }
+    console.error(`[website-design-lead] owner email not sent (lead ${stored ? "saved" : "NOT saved"}):`, problem);
+    return false;
   };
 
-  // Healthy database: a missing Twilio setup still fails the request, as before.
-  if (stored) twilioEnv();
-
-  let ownerSid: string | null;
   if (stored) {
-    ({ ownerSid } = await sendOwnerTexts());
+    // The text comes first; the email only when it did not go out. The lead is
+    // saved, so the visitor gets a success either way.
+    await textOwner(Math.min(ALERT_TIMEOUT_MS, TOTAL_BUDGET_MS - EMAIL_RESERVE_MS - (Date.now() - started)));
+    if (!sent.alerted) await emailOwner(Math.min(ALERT_TIMEOUT_MS, TOTAL_BUDGET_MS - (Date.now() - started)));
   } else {
     // Nothing saved: text and email, each on its own. If neither gets through
     // the visitor must see an error, not a false confirmation.
-    const [text, email] = await Promise.allSettled([
-      withTimeout(sendOwnerTexts(), ALERT_TIMEOUT_MS, "owner text"),
-      withTimeout(
-        (async () => {
-          const mail = unsavedLeadEmail({
-            name, business, phone, appointment, tag, kind, profile, bookingLink, page, attribution,
-            canPay: input.canPay, niche: input.niche || "", applicant: input.applicant, gbp: input.gbp,
-          });
-          return sendEmail({ to: ownerEmail(), ...mail });
-        })(),
-        ALERT_TIMEOUT_MS,
-        "owner email",
-      ),
-    ]);
-    const texted = text.status === "fulfilled" && text.value.alerted;
-    const emailed = email.status === "fulfilled" && email.value === "sent";
-    if (!emailed) {
-      console.error(
-        "[website-design-lead] unsaved lead email not sent:",
-        email.status === "rejected" ? logSafeError(email.reason) : "RESEND_API_KEY or OWNER_ALERT_EMAIL missing",
-      );
-    }
-    if (!texted && !emailed) throw new Error("Could not save your request. Please try again.");
-    ownerSid = text.status === "fulfilled" ? text.value.ownerSid : null;
+    const [, emailed] = await Promise.all([textOwner(ALERT_TIMEOUT_MS), emailOwner(ALERT_TIMEOUT_MS)]);
+    if (!sent.alerted && !emailed) throw new Error("Could not save your request. Please try again.");
   }
 
   // The lead's opener is sent by sendLeadOpener() after LEAD_OPENER_DELAY_MS
   // — a pause so it reads like a person getting to it, not an autoresponder.
   // The route schedules it with next/server after() so the form gets its
   // response immediately.
-  return { ok: true, phone, duplicate: false, leadSms: input.canPay && !site ? "scheduled" : null, ownerSms: ownerSid, ...(stored ? {} : { saved: false as const }) };
+  return { ok: true, phone, duplicate: false, leadSms: input.canPay && !site ? "scheduled" : null, ownerSms: sent.ownerSid, ...(stored ? {} : { saved: false as const }) };
 }
 
 // 30s (owner, 2026-09-18; was 7s). The route's maxDuration is 60s and the

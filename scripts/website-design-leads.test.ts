@@ -254,7 +254,9 @@ console.log(longSrc);
 type Mode = "ok" | "402" | "hang" | "slotTaken" | "upsertFails" | "duplicate" | "openerWritesFail";
 const net = {
   db: "402" as Mode,
-  twilio: true,
+  // true = works, false = errors, "hang" = never answers,
+  // "hangAfterFirst" = the alert goes out, the follow-up never answers.
+  twilio: true as boolean | "hang" | "hangAfterFirst",
   email: true,
   queries: [] as string[],
   texts: [] as { To: string; From: string; Body: string }[],
@@ -269,6 +271,7 @@ const rows = (r: string[][] = []) =>
 globalThis.fetch = (async (input: any, init?: any) => {
   const url = String(input);
   if (url.includes("api.twilio.com")) {
+    if (net.twilio === "hang" || (net.twilio === "hangAfterFirst" && net.texts.length)) return new Promise<Response>(() => {});
     if (!net.twilio) return json({ message: `The 'To' number ${OWNER_ALERT_NUMBER} is not valid` }, 400);
     const p = new URLSearchParams(String(init.body));
     net.texts.push({ To: p.get("To")!, From: p.get("From")!, Body: p.get("Body")! });
@@ -309,7 +312,7 @@ delete process.env.SETUP_CALL_FROM_EMAIL;
 const realError = console.error;
 console.error = (...a: unknown[]) => void net.logs.push(a.map(String).join(" "));
 
-const reset = (db: Mode, o: { twilio?: boolean; email?: boolean } = {}) => {
+const reset = (db: Mode, o: { twilio?: typeof net.twilio; email?: boolean } = {}) => {
   net.db = db;
   net.twilio = o.twilio ?? true;
   net.email = o.email ?? true;
@@ -491,6 +494,58 @@ async function databaseDownTests() {
   assert.equal(r.saved, false);
   assert.deepEqual(bodies(), expectedTexts);
   assert.equal(net.emails.length, 1);
+
+  // Lead saved but the owner text does not go out: the same email, saying so.
+  const savedEmail = () => {
+    assert.equal(net.emails.length, 1);
+    const m = net.emails[0];
+    assert.equal(m.subject, "Text did not go through: new booked call from Test Person");
+    assert.ok(m.text.includes("The text alert for this booked call did not go through."), m.text);
+    assert.ok(m.text.includes("The lead is saved in the inbox.") && m.text.includes(`Phone: ${phone}`), m.text);
+    assert.ok(!m.text.includes("only saved copy"), m.text);
+  };
+  const stored = { ok: true, phone, duplicate: false, leadSms: "scheduled", ownerSms: null };
+
+  reset("ok", { twilio: false });
+  assert.deepEqual(await createWebsiteDesignLead(booking), stored);
+  savedEmail();
+  noPrivateLogs();
+
+  reset("ok", { twilio: "hang" });
+  let t0 = Date.now();
+  assert.deepEqual(await createWebsiteDesignLead(booking), stored);
+  assert.ok(Date.now() - t0 >= 9_900 && Date.now() - t0 < 12_000);
+  savedEmail();
+
+  delete process.env.TWILIO_FROM_NUMBER;
+  reset("ok");
+  res = await leadRoute(request("", { ...booking, variant: "booking" }));
+  assert.equal(res.status, 200);
+  assert.equal(net.texts.length, 0);
+  savedEmail();
+  process.env.TWILIO_FROM_NUMBER = "+15555550100";
+
+  reset("ok", { twilio: false, email: false });
+  assert.deepEqual(await createWebsiteDesignLead(booking), stored);
+  assert.ok(net.logs.some((l) => l.includes("owner email not sent (lead saved)")));
+  noPrivateLogs();
+
+  // The alert went out and a follow-up text hangs: that counts as texted.
+  reset("ok", { twilio: "hangAfterFirst" });
+  r = await createWebsiteDesignLead(booking);
+  assert.equal(r.ownerSms, "SM1");
+  assert.equal(net.emails.length, 0);
+  // Nothing saved and no email: the alert that did go out is enough.
+  reset("402", { twilio: "hangAfterFirst", email: false });
+  r = await createWebsiteDesignLead(booking);
+  assert.equal(r.ownerSms, "SM1");
+  assert.equal(r.saved, false);
+
+  // Slow all the way: database timeout plus hanging text stays under 19 s.
+  reset("hang", { twilio: "hang" });
+  t0 = Date.now();
+  assert.equal((await createWebsiteDesignLead(booking)).saved, false);
+  assert.ok(Date.now() - t0 < 19_000, String(Date.now() - t0));
 
   console.error = realError;
   console.log("\ndatabase down tests passed");
